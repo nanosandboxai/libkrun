@@ -1393,7 +1393,9 @@ static int mount_extra_virtiofs(void)
         int n_obj_tokens = tokens[tok_idx].size;
 
         tok_idx++; /* move past the object token */
-        for (int prop = 0; prop < n_obj_tokens * 2 && tok_idx < num_tokens; prop++) {
+        /* jsmn reports an object's member count (key/value pairs); each
+         * iteration below consumes one pair (2 tokens). */
+        for (int prop = 0; prop < n_obj_tokens && tok_idx < num_tokens; prop++) {
             if (jsoneq(data, &tokens[tok_idx], "tag") == 0) {
                 tok_idx++;
                 int len = tokens[tok_idx].end - tokens[tok_idx].start;
