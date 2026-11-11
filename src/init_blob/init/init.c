@@ -1349,6 +1349,39 @@ close_socket:
 /* ── Next-mode: extra virtiofs mounts ──────────────────────────────────── */
 
 /*
+ * Recursively create every missing component of `path` (like `mkdir -p`).
+ * Extra virtiofs mount targets can be nested (e.g. the agent-state dirs
+ * under the guest home), so a plain mkdir() fails when a parent is absent.
+ * Returns 0 on success, -1 on error (errno set).
+ */
+static int mkdir_p(const char *path, mode_t mode)
+{
+    char *tmp = strdup(path);
+    if (!tmp) {
+        return -1;
+    }
+
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, mode) < 0 && errno != EEXIST) {
+                free(tmp);
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+
+    if (mkdir(tmp, mode) < 0 && errno != EEXIST) {
+        free(tmp);
+        return -1;
+    }
+
+    free(tmp);
+    return 0;
+}
+
+/*
  * Parse KRUN_EXTRA_MOUNTS JSON array and mount each entry.
  * Each entry: {"tag":"<tag>","target":"<path>","readonly":true|false}
  * Returns 0 on success, -1 on error.
@@ -1426,9 +1459,8 @@ static int mount_extra_virtiofs(void)
             goto cleanup;
         }
 
-        /* Create target directory */
-        if (mkdir(target, 0755) < 0 && errno != EEXIST) {
-            printf("mount_extra_virtiofs: mkdir(%s) failed: %s\n", target, strerror(errno));
+        if (mkdir_p(target, 0755) < 0) {
+            printf("mount_extra_virtiofs: mkdir -p(%s) failed: %s\n", target, strerror(errno));
             free(tag);
             free(target);
             goto cleanup;
