@@ -1537,6 +1537,20 @@ static int load_env_file(void)
     fclose(f);
     buf[size] = '\0';
 
+    /*
+     * The file carries sandbox secrets and registry credentials in plaintext
+     * on a read-write share. Remove it once read so it is not readable in the
+     * guest (or, through the share, on the host) for the VM's lifetime. If
+     * unlink fails, empty it instead.
+     */
+    if (unlink(path) < 0) {
+        printf("Warning: cannot unlink env file %s: %s\n", path, strerror(errno));
+        if (truncate(path, 0) < 0) {
+            printf("Warning: cannot truncate env file %s: %s\n", path,
+                   strerror(errno));
+        }
+    }
+
     p = buf;
     end = buf + size;
     while (p < end) {
@@ -1557,6 +1571,37 @@ static int load_env_file(void)
 
     free(buf);
     return 0;
+}
+
+/*
+ * Unset, in the PID-1 workload only, the comma-separated variable names in
+ * KRUN_SCRUB_ENV (e.g. NANOSB_DOCKER_AUTH), plus the boot-only
+ * NANOSB_ENV_FILE / KRUN_SCRUB_ENV themselves. Runs after the exec agent was
+ * spawned, so the agent still inherits them.
+ */
+static void scrub_workload_env(void)
+{
+    const char *spec = getenv("KRUN_SCRUB_ENV");
+
+    if (spec && *spec != '\0') {
+        char *list = strdup(spec);
+        char *save = NULL;
+        char *name;
+
+        if (!list) {
+            printf("Warning: out of memory scrubbing the workload env\n");
+        } else {
+            for (name = strtok_r(list, ",", &save); name;
+                 name = strtok_r(NULL, ",", &save)) {
+                if (*name != '\0') {
+                    unsetenv(name);
+                }
+            }
+            free(list);
+        }
+    }
+    unsetenv("KRUN_SCRUB_ENV");
+    unsetenv("NANOSB_ENV_FILE");
 }
 
 /* ── Next-mode: background workload exec agent ─────────────────────────── */
@@ -2100,6 +2145,8 @@ int main(int argc, char **argv)
             exit(125);
         }
 #endif
+        scrub_workload_env();
+
         // Set group first as otherwise we don't have permission to set user
         if (config_gid) {
             setgid_wrapper(config_gid);
