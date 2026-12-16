@@ -54,6 +54,47 @@ extern "C" fn ensure_stdio() {
 #[unsafe(link_section = ".init_array")]
 static ENSURE_STDIO_CTOR: extern "C" fn() = ensure_stdio;
 
+/// Reopen the console on the final /dev.
+///
+/// The kernel opens init's stdio on the initramfs's own /dev/console node,
+/// before devtmpfs is mounted over /dev. That node is a different inode from
+/// /dev/console as seen from the workload, so ttyname() (and `tty`, and
+/// everything that looks up its terminal by name) fails with "not a tty".
+/// Replace every stdio fd that is the console with a fresh open of
+/// /dev/console; fds already pointing elsewhere are left alone.
+#[cfg(target_os = "linux")]
+fn reopen_console() {
+    use nix::fcntl::{self, OFlag};
+    use nix::sys::stat::{Mode, fstat};
+    use std::os::fd::{AsRawFd, BorrowedFd};
+
+    let console = libc::makedev(5, 1);
+    let is_console = |fd: i32| {
+        fstat(unsafe { BorrowedFd::borrow_raw(fd) })
+            .is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFCHR && st.st_rdev == console)
+    };
+    let fds: Vec<i32> = [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO]
+        .into_iter()
+        .filter(|&fd| is_console(fd))
+        .collect();
+    if fds.is_empty() {
+        return;
+    }
+    let Ok(new_fd) = fcntl::open(
+        c"/dev/console",
+        OFlag::O_RDWR | OFlag::O_NOCTTY,
+        Mode::empty(),
+    ) else {
+        return;
+    };
+    for fd in fds {
+        unsafe { libc::dup2(new_fd.as_raw_fd(), fd) };
+    }
+    if new_fd.as_raw_fd() <= libc::STDERR_FILENO {
+        std::mem::forget(new_fd);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "freebsd")]
     freebsd::open_console();
@@ -79,6 +120,9 @@ fn main() -> anyhow::Result<()> {
         fs::mount_block_root_device()?;
         fs::mount_shared_root()?;
     }
+
+    #[cfg(target_os = "linux")]
+    reopen_console();
 
     let _ = nix::unistd::setsid();
     unsafe { libc::ioctl(0, libc::TIOCSCTTY as _, 1i32) };
