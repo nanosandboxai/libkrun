@@ -15,7 +15,7 @@ mod packet;
 mod proxy;
 mod proxy_map;
 mod reaper;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod timesync;
 #[cfg(feature = "tsi-fault-injection")]
 mod tsi_control_faults;

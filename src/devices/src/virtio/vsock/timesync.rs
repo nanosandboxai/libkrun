@@ -12,6 +12,8 @@ use vm_memory::GuestMemoryMmap;
 const UPDATE_INTERVAL: u64 = 60 * 1000 * 1000 * 1000;
 const SLEEP_NSECS: u64 = 2 * 1000 * 1000 * 1000;
 const TSYNC_PORT: u32 = 123;
+/// Sends at the next iterations after boot and after a long nap.
+const FOLLOW_UPS: u32 = 3;
 
 pub struct TimesyncThread {
     cid: u64,
@@ -60,6 +62,12 @@ impl TimesyncThread {
     fn work(&mut self) {
         let mut last_update = 0u64;
         let mut last_awake = utils::time::get_time(utils::time::ClockType::Real);
+        // Extra sends on the next iterations (one per SLEEP_NSECS). The first
+        // packet after boot arrives before krun-init listens, and the one
+        // sent right after a long nap is stamped while the guest is still
+        // catching up: it is applied late, i.e. stale (0.3-0.7 s seen with
+        // WHP). Follow-ups a few seconds later reach a settled guest.
+        let mut follow_ups = FOLLOW_UPS;
         loop {
             let now = utils::time::get_time(utils::time::ClockType::Real);
             /*
@@ -68,7 +76,15 @@ impl TimesyncThread {
              * system forced us to take a long nap), or if UPDATE_INTERVAL
              * has been reached.
              */
-            if (now - last_awake) >= (SLEEP_NSECS * 3) || (now - last_update) >= UPDATE_INTERVAL {
+            let napped = (now - last_awake) >= (SLEEP_NSECS * 3);
+            if napped || (now - last_update) >= UPDATE_INTERVAL {
+                self.send_time(now);
+                last_update = now;
+                if napped {
+                    follow_ups = FOLLOW_UPS;
+                }
+            } else if follow_ups > 0 {
+                follow_ups -= 1;
                 self.send_time(now);
                 last_update = now;
             }

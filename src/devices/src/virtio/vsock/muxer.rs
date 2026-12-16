@@ -25,7 +25,7 @@ use super::packet::{TsiGetnameRsp, VsockPacket, address_family};
 use super::proxy::{Proxy, ProxyRemoval, ProxyStatus, ProxyUpdate};
 use super::proxy_map::{ProxyKey, ProxyMap, ProxyTable};
 use super::reaper::ReaperThread;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use super::timesync::TimesyncThread;
 use super::tsi_dgram::TsiDgramProxy;
 use super::tsi_stream::TsiStreamProxy;
@@ -245,7 +245,12 @@ impl VsockMuxer {
         self.mem = Some(mem.clone());
         self.interrupt = Some(interrupt.clone());
 
-        #[cfg(target_os = "macos")]
+        // Neither HVF nor WHP gives the guest a paravirtual wall clock that
+        // follows the host (as kvmclock does on Linux): when the VMM process
+        // is suspended (laptop sleep, NtSuspendProcess) the guest clock falls
+        // behind. The timesync thread notices the long nap and pushes the host
+        // time to krun-init's timesync listener (init built with `timesync`).
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let timesync =
                 TimesyncThread::new(self.cid, mem.clone(), queue.clone(), interrupt.clone());
