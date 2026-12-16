@@ -419,10 +419,28 @@ impl Epoll {
         match operation {
             ControlOperation::Add => {
                 if watches.contains_key(&handle) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "handle already registered",
-                    ));
+                    match handle {
+                        // Linux drops an fd from every epoll set when it is
+                        // closed; Winsock has no such hook, and it hands the
+                        // value of a closed SOCKET to the next socket()
+                        // call. A socket closed without a Delete (e.g. a TSI
+                        // datagram proxy released by the guest) therefore
+                        // leaves a dead watch under a value that a brand-new
+                        // socket now owns. Its WSAEventSelect binding died
+                        // with the old socket, so the watch can never fire:
+                        // retire it and register the new socket in its place.
+                        PollHandle::Socket(_) => {
+                            let stale = watches.remove(&handle).unwrap();
+                            debug!("replacing stale watch for reused socket {handle:?}");
+                            self.retire_watch(stale);
+                        }
+                        PollHandle::Event(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                "handle already registered",
+                            ));
+                        }
+                    }
                 }
 
                 let (fd, socket, readable_close) = match handle {
@@ -520,36 +538,41 @@ impl Epoll {
                 let watch_ptr = watches.remove(&handle).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "handle not registered")
                 })?;
-
-                let watch = unsafe { &*watch_ptr };
-                watch.is_active.store(false, Ordering::Release);
-                unsafe {
-                    let _ = NtCancelWaitCompletionPacket(watch.wcp, 1);
-                    CloseHandle(watch.wcp);
-                    if let Some(socket) = watch.socket {
-                        WSAEventSelect(socket, 0, 0);
-                    }
-                }
-
-                // Add the Watch to the zombies list with the current time
-                // so we can drop it safely after some delay.
-                let mut zombies = self.iocp.zombies.lock().unwrap();
-                zombies.push((Instant::now(), watch_ptr));
-
-                zombies.retain(|(deleted_at, ptr)| {
-                    if deleted_at.elapsed() > GC_THRESHOLD {
-                        // Free the Watch from the heap
-                        unsafe {
-                            let _ = Box::from_raw(*ptr);
-                        }
-                        false // Remove from the vector
-                    } else {
-                        true // Keep in the vector
-                    }
-                });
+                self.retire_watch(watch_ptr);
             }
         }
         Ok(())
+    }
+
+    /// Deactivate a watch already removed from `watches` and park it on the
+    /// zombie list until in-flight completion packets have drained.
+    fn retire_watch(&self, watch_ptr: *mut Watch) {
+        let watch = unsafe { &*watch_ptr };
+        watch.is_active.store(false, Ordering::Release);
+        unsafe {
+            let _ = NtCancelWaitCompletionPacket(watch.wcp, 1);
+            CloseHandle(watch.wcp);
+            if let Some(socket) = watch.socket {
+                WSAEventSelect(socket, 0, 0);
+            }
+        }
+
+        // Add the Watch to the zombies list with the current time
+        // so we can drop it safely after some delay.
+        let mut zombies = self.iocp.zombies.lock().unwrap();
+        zombies.push((Instant::now(), watch_ptr));
+
+        zombies.retain(|(deleted_at, ptr)| {
+            if deleted_at.elapsed() > GC_THRESHOLD {
+                // Free the Watch from the heap
+                unsafe {
+                    let _ = Box::from_raw(*ptr);
+                }
+                false // Remove from the vector
+            } else {
+                true // Keep in the vector
+            }
+        });
     }
 
     /// Block until at least one registered handle is signaled, or until
@@ -1172,6 +1195,54 @@ mod tests {
 
         epoll
             .ctl_socket(ControlOperation::Delete, client_fd, &EpollEvent::default())
+            .unwrap();
+    }
+
+    /// Regression test: a socket closed without `Delete` leaves its watch
+    /// behind, and Winsock reuses the SOCKET value for the next socket. Adding
+    /// the new socket must succeed and deliver its events (TSI: the first TCP
+    /// connect after a UDP DNS lookup failed with "handle already registered").
+    #[test]
+    fn test_add_replaces_watch_of_closed_reused_socket() {
+        use std::net::{TcpListener, TcpStream, UdpSocket};
+        use std::os::windows::io::{AsRawSocket, IntoRawSocket};
+        use windows_sys::Win32::Networking::WinSock::closesocket;
+
+        let mut epoll = Epoll::new().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Find a UDP socket whose value the next TCP socket reuses.
+        let mut reused = None;
+        for _ in 0..256 {
+            let udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+            let udp_fd = udp.into_raw_socket() as SOCKET;
+            epoll
+                .ctl_socket(ControlOperation::Add, udp_fd, &EpollEvent::new(EventSet::IN, 1))
+                .unwrap();
+            unsafe { closesocket(udp_fd) }; // no Delete, like a released proxy
+            let tcp = TcpStream::connect(addr).unwrap();
+            if tcp.as_raw_socket() as SOCKET == udp_fd {
+                reused = Some(tcp);
+                break;
+            }
+            // Not reused: clean up the dead watch and try again.
+            let _ = epoll.ctl_socket(ControlOperation::Delete, udp_fd, &EpollEvent::default());
+        }
+        let tcp = reused.expect("Winsock never reused a closed SOCKET value");
+        let fd = tcp.as_raw_socket() as SOCKET;
+        epoll
+            .ctl_socket(ControlOperation::Add, fd, &EpollEvent::new(EventSet::IN, 2))
+            .expect("Add over a stale watch of a closed socket must succeed");
+
+        let (mut peer, _) = listener.accept().unwrap();
+        std::io::Write::write_all(&mut peer, b"x").unwrap();
+        let mut events = [EpollEvent::default(); 4];
+        assert_eq!(epoll.wait(4, 2000, &mut events).unwrap(), 1);
+        assert_eq!(events[0].data(), 2);
+        assert!(events[0].event_set().contains(EventSet::IN));
+        epoll
+            .ctl_socket(ControlOperation::Delete, fd, &EpollEvent::default())
             .unwrap();
     }
 

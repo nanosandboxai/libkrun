@@ -604,9 +604,13 @@ pub(crate) fn update_peer_credit(
     }
 }
 
-pub(crate) fn release(_proxy: &mut super::TsiDgramProxy) -> ProxyUpdate {
+pub(crate) fn release(proxy: &mut super::TsiDgramProxy) -> ProxyUpdate {
+    // Closing a SOCKET does not remove it from the Windows epoll emulation
+    // (unlike an fd on Linux), and Winsock reuses the value for the next
+    // socket. Drop the watch before the proxy, and with it the socket, goes.
     ProxyUpdate {
         remove_proxy: ProxyRemoval::Immediate,
+        polling: Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty())),
         ..Default::default()
     }
 }
