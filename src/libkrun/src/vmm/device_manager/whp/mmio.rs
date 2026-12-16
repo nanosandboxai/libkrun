@@ -7,12 +7,13 @@
 //! no ioeventfd/irqfd mechanisms. Interrupt delivery goes through the
 //! userspace virtio transport layer instead.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::{fmt, io};
 
 use devices::DeviceType;
 use kernel::cmdline as kernel_cmdline;
+
+use crate::vmm::device_manager::irq::{IrqAllocator, IrqsExhausted};
 
 /// Errors for MMIO device manager.
 #[allow(clippy::enum_variant_names)]
@@ -64,6 +65,12 @@ impl From<devices::virtio::CreateMmioTransportError> for Error {
     }
 }
 
+impl From<IrqsExhausted> for Error {
+    fn from(_: IrqsExhausted) -> Self {
+        Self::IrqsExhausted
+    }
+}
+
 type Result<T> = ::std::result::Result<T, Error>;
 
 /// This represents the size of the mmio device specified to the kernel as a cmdline option
@@ -76,20 +83,18 @@ const MMIO_LEN: u64 = 0x1000;
 pub struct MMIODeviceManager {
     pub bus: devices::Bus,
     mmio_base: u64,
-    irq: u32,
-    last_irq: u32,
-    id_to_dev_info: HashMap<(DeviceType, String), MMIODeviceInfo>,
+    irqs: IrqAllocator,
+    device_info: Vec<(DeviceType, MMIODeviceInfo)>,
 }
 
 impl MMIODeviceManager {
     /// Create a new DeviceManager handling mmio devices (virtio net, block).
-    pub fn new(mmio_base: &mut u64, irq_interval: (u32, u32)) -> MMIODeviceManager {
+    pub fn new(mmio_base: &mut u64, irqs: IrqAllocator) -> MMIODeviceManager {
         MMIODeviceManager {
             mmio_base: *mmio_base,
-            irq: irq_interval.0,
-            last_irq: irq_interval.1,
+            irqs,
             bus: devices::Bus::new(),
-            id_to_dev_info: HashMap::new(),
+            device_info: Vec::new(),
         }
     }
 
@@ -98,27 +103,23 @@ impl MMIODeviceManager {
         &mut self,
         mut mmio_device: devices::virtio::MmioTransport,
         type_id: u32,
-        device_id: String,
     ) -> Result<(u64, u32)> {
-        if self.irq > self.last_irq {
-            return Err(Error::IrqsExhausted);
-        }
+        let irq = self.irqs.alloc()?;
 
-        mmio_device.set_irq_line(self.irq);
+        mmio_device.set_irq_line(irq);
 
         self.bus
             .insert(Arc::new(Mutex::new(mmio_device)), self.mmio_base, MMIO_LEN)
             .map_err(Error::BusError)?;
-        let ret = (self.mmio_base, self.irq);
-        self.id_to_dev_info.insert(
-            (DeviceType::Virtio(type_id), device_id),
+        let ret = (self.mmio_base, irq);
+        self.device_info.push((
+            DeviceType::Virtio(type_id),
             MMIODeviceInfo {
                 addr: self.mmio_base,
-                irq: self.irq,
+                irq,
             },
-        );
+        ));
         self.mmio_base += MMIO_LEN;
-        self.irq += 1;
 
         Ok(ret)
     }
@@ -165,9 +166,9 @@ impl MMIODeviceManager {
     /// Returns the address and interrupt assigned to each virtio-mmio device.
     pub fn virtio_mmio_devices(&self) -> Vec<(u64, u32)> {
         let mut devices = self
-            .id_to_dev_info
+            .device_info
             .iter()
-            .filter_map(|((device_type, _), info)| {
+            .filter_map(|(device_type, info)| {
                 matches!(device_type, DeviceType::Virtio(_)).then_some((info.addr, info.irq))
             })
             .collect::<Vec<_>>();
@@ -203,13 +204,11 @@ mod tests {
             device: Arc<Mutex<dyn devices::virtio::VirtioDevice>>,
             cmdline: &mut kernel_cmdline::Cmdline,
             type_id: u32,
-            device_id: &str,
         ) -> Result<u64> {
             let mmio_device =
                 devices::virtio::MmioTransport::new(guest_mem, DummyIrqChip::new().into(), device)
                     .unwrap();
-            let (mmio_base, irq) =
-                self.register_mmio_device(mmio_device, type_id, device_id.to_string())?;
+            let (mmio_base, irq) = self.register_mmio_device(mmio_device, type_id)?;
             self.add_device_to_cmdline(cmdline, mmio_base, irq)?;
             Ok(mmio_base)
         }
@@ -283,15 +282,17 @@ mod tests {
         let start_addr2 = GuestAddress(0x1000);
         let guest_mem =
             GuestMemoryMmap::from_ranges(&[(start_addr1, 0x1000), (start_addr2, 0x1000)]).unwrap();
-        let mut device_manager =
-            MMIODeviceManager::new(&mut 0xd000_0000, (arch::IRQ_BASE, arch::IRQ_MAX));
+        let mut device_manager = MMIODeviceManager::new(
+            &mut 0xd000_0000,
+            IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, &[]),
+        );
 
         let mut cmdline = kernel_cmdline::Cmdline::new(4096);
         let dummy = Arc::new(Mutex::new(DummyDevice::new()));
 
         assert!(
             device_manager
-                .register_virtio_device(guest_mem, dummy, &mut cmdline, 0, "dummy")
+                .register_virtio_device(guest_mem, dummy, &mut cmdline, 0)
                 .is_ok()
         );
     }
@@ -302,8 +303,10 @@ mod tests {
         let start_addr2 = GuestAddress(0x1000);
         let guest_mem =
             GuestMemoryMmap::from_ranges(&[(start_addr1, 0x1000), (start_addr2, 0x1000)]).unwrap();
-        let mut device_manager =
-            MMIODeviceManager::new(&mut 0xd000_0000, (arch::IRQ_BASE, arch::IRQ_MAX));
+        let mut device_manager = MMIODeviceManager::new(
+            &mut 0xd000_0000,
+            IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, &[]),
+        );
 
         let mut cmdline = kernel_cmdline::Cmdline::new(4096);
 
@@ -314,7 +317,6 @@ mod tests {
                     Arc::new(Mutex::new(DummyDevice::new())),
                     &mut cmdline,
                     0,
-                    "dummy1",
                 )
                 .unwrap();
         }
@@ -327,7 +329,6 @@ mod tests {
                         Arc::new(Mutex::new(DummyDevice::new())),
                         &mut cmdline,
                         0,
-                        "dummy2"
                     )
                     .unwrap_err()
             ),
@@ -344,8 +345,10 @@ mod tests {
 
     #[test]
     fn test_error_messages() {
-        let device_manager =
-            MMIODeviceManager::new(&mut 0xd000_0000, (arch::IRQ_BASE, arch::IRQ_MAX));
+        let device_manager = MMIODeviceManager::new(
+            &mut 0xd000_0000,
+            IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, &[]),
+        );
         let mut cmdline = kernel_cmdline::Cmdline::new(4096);
         let e = Error::Cmdline(
             cmdline
@@ -355,7 +358,7 @@ mod tests {
                         "{}K@0x{:08x}:{}",
                         MMIO_LEN / 1024,
                         device_manager.mmio_base,
-                        device_manager.irq
+                        arch::IRQ_BASE
                     ),
                 )
                 .unwrap_err(),
@@ -398,42 +401,32 @@ mod tests {
         let start_addr2 = GuestAddress(0x1000);
         let guest_mem =
             GuestMemoryMmap::from_ranges(&[(start_addr1, 0x1000), (start_addr2, 0x1000)]).unwrap();
-        let mut device_manager =
-            MMIODeviceManager::new(&mut 0xd000_0000, (arch::IRQ_BASE, arch::IRQ_MAX));
-        let mut cmdline = kernel_cmdline::Cmdline::new(4096);
-        let dummy = Arc::new(Mutex::new(DummyDevice::new()));
-
-        let type_id = 0;
-        let id = String::from("foo");
-        if let Ok(addr) =
-            device_manager.register_virtio_device(guest_mem, dummy, &mut cmdline, type_id, &id)
-        {
-            assert!(
-                device_manager
-                    .get_device(DeviceType::Virtio(type_id), &id)
-                    .is_some()
-            );
-            assert_eq!(
-                addr,
-                device_manager.id_to_dev_info[&(DeviceType::Virtio(type_id), id.clone())].addr
-            );
-            assert_eq!(
-                arch::IRQ_BASE,
-                device_manager.id_to_dev_info[&(DeviceType::Virtio(type_id), id.clone())].irq
-            );
-        }
-        let id = "bar";
-        assert!(
-            device_manager
-                .get_device(DeviceType::Virtio(type_id), id)
-                .is_none()
+        let mut device_manager = MMIODeviceManager::new(
+            &mut 0xd000_0000,
+            IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, &[]),
         );
+        let mut cmdline = kernel_cmdline::Cmdline::new(4096);
+        let addr = device_manager
+            .register_virtio_device(
+                guest_mem,
+                Arc::new(Mutex::new(DummyDevice::new())),
+                &mut cmdline,
+                0,
+            )
+            .unwrap();
+        let (device_type, info) = &device_manager.device_info[0];
+        assert_eq!(*device_type, DeviceType::Virtio(0));
+        assert!(device_manager.bus.get_device(addr).is_some());
+        assert_eq!(info.addr, addr);
+        assert_eq!(info.irq, arch::IRQ_BASE);
     }
 
     #[test]
     fn test_register_ioapic_none() {
-        let mut device_manager =
-            MMIODeviceManager::new(&mut 0xd000_0000, (arch::IRQ_BASE, arch::IRQ_MAX));
+        let mut device_manager = MMIODeviceManager::new(
+            &mut 0xd000_0000,
+            IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, &[]),
+        );
         assert!(device_manager.register_mmio_ioapic(None).is_ok());
     }
 }

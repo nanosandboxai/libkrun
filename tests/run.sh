@@ -10,18 +10,6 @@ OS=$(uname -s)
  # macOS uses the string "arm64" but Rust uses "aarch64"
 ARCH=$(uname -m | sed 's/^arm64$/aarch64/')
 
-# Set the OS-specific library path from LIBKRUN_LIB_PATH.
-# On macOS, SIP strips DYLD_LIBRARY_PATH when executing scripts via a shebang,
-# so the Makefile passes it through this alternative variable instead.
-# We do the same on Linux for consistency.
-if [ -n "${LIBKRUN_LIB_PATH}" ]; then
-	if [ "$OS" = "Darwin" ]; then
-		export DYLD_LIBRARY_PATH="${LIBKRUN_LIB_PATH}:${DYLD_LIBRARY_PATH}"
-	else
-		export LD_LIBRARY_PATH="${LIBKRUN_LIB_PATH}:${LD_LIBRARY_PATH}"
-	fi
-fi 
-
 GUEST_TARGET="${ARCH}-unknown-linux-musl"
 
 # Run the unit tests first (this tests the testing framework itself not libkrun).
@@ -51,6 +39,9 @@ cargo build --target=$GUEST_TARGET -p guest-agent
 RUNNER_FEATURES=""
 if [ "${KRUN_TEST_FFI}" = "1" ]; then
 	RUNNER_FEATURES="--no-default-features --features ffi"
+fi
+if [ -n "${KRUN_TEST_TSI_FAULTS}" ] && [ "${KRUN_TEST_FFI}" != "1" ]; then
+	RUNNER_FEATURES="$RUNNER_FEATURES --features tsi-fault-injection"
 fi
 cargo build -p runner $RUNNER_FEATURES
 
@@ -221,6 +212,24 @@ if [ -z "${KRUN_TEST_GVPROXY_PATH}" ]; then
 			fi
 		fi
 	fi
+fi
+
+# Set the OS-specific library path from LIBKRUN_LIB_PATH.
+# On macOS, SIP strips DYLD_LIBRARY_PATH when executing scripts via a shebang,
+# so the Makefile passes it through this alternative variable instead.
+# We do the same on Linux for consistency.
+if [ -n "${LIBKRUN_LIB_PATH}" ]; then
+	if [ "$OS" = "Darwin" ]; then
+		export DYLD_LIBRARY_PATH="${LIBKRUN_LIB_PATH}:${DYLD_LIBRARY_PATH}"
+	else
+		export LD_LIBRARY_PATH="${LIBKRUN_LIB_PATH}:${LD_LIBRARY_PATH}"
+	fi
+fi
+
+# macOS has no user namespaces, so tests that require uid mapping skip
+# themselves through this flag.
+if [ "$OS" = "Darwin" ]; then
+	export KRUN_NO_UNSHARE=1
 fi
 
 exec target/debug/runner "$@"

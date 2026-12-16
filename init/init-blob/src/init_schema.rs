@@ -32,6 +32,12 @@ pub struct Mount {
     pub source: String,
 }
 
+/// Control server settings (exec and signal delivery for the host).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ControlServerConfig {
+    pub vsock_port: u32,
+}
+
 /// Config envelope (matches what the init binary parses).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -40,4 +46,14 @@ pub(crate) struct ConfigSchema {
     pub process: ProcessConfig,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<Mount>,
+    /// Configure the guest network interface with DHCP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dhcp: Option<bool>,
+    /// Keep the guest's DHCP lease renewed, retrying lost requests, instead of
+    /// configuring the interface once. Intended for guests on a physical
+    /// network.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dhcp_renew: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_server: Option<ControlServerConfig>,
 }

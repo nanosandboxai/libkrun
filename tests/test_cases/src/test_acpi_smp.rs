@@ -7,20 +7,21 @@ pub struct TestAcpiSmp {
 #[host]
 mod host {
     use super::*;
-    use crate::common::{init_config_builder, init_krun, setup_standard_devices_from};
+    use crate::common::{init_config_builder, setup_standard_devices_from};
     use crate::{ShouldRun, Test, TestSetup};
 
     impl Test for TestAcpiSmp {
         fn should_run(&self) -> ShouldRun {
-            if cfg!(target_arch = "x86_64") {
-                ShouldRun::No("disabled until libkrunfw ACPI is released")
-            } else {
+            if !cfg!(target_arch = "x86_64") {
                 ShouldRun::No("ACPI table generation is x86_64-only")
+            } else if cfg!(windows) {
+                ShouldRun::No("ACPI guest boot is not working on WHP yet")
+            } else {
+                ShouldRun::Yes
             }
         }
 
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
-            init_krun()?;
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
             let stderr = std::io::stderr();

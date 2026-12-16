@@ -12,6 +12,7 @@ use crate::{ShouldRun, TestSetup};
 const DEFAULT_TAP_NAME: &str = "tap0";
 const HOST_IP: [u8; 4] = [10, 0, 0, 1];
 const NETMASK: [u8; 4] = [255, 255, 255, 0];
+const ROUTER_OPTION: &str = "--dhcp-option=3,10.0.0.1";
 
 fn interface_exists(name: &str) -> bool {
     std::path::Path::new(&format!("/sys/class/net/{}", name)).exists()
@@ -143,13 +144,24 @@ pub(crate) fn cleanup() {
     }
 }
 
-fn start_dhcp_server(tap_name: &str, test_setup: &TestSetup) -> anyhow::Result<()> {
+fn start_dhcp_server(
+    tap_name: &str,
+    test_setup: &TestSetup,
+    lease_secs: Option<u32>,
+    log_dhcp: bool,
+    options: &[&str],
+) -> anyhow::Result<()> {
     let lease_file = test_setup.tmp_dir.join("dnsmasq.leases");
-    let child = Command::new("dnsmasq")
-        .arg("--no-daemon")
+    let range = match lease_secs {
+        Some(secs) => format!("--dhcp-range=10.0.0.2,10.0.0.10,255.255.255.0,{secs}s"),
+        None => "--dhcp-range=10.0.0.2,10.0.0.10,255.255.255.0".to_string(),
+    };
+
+    let mut cmd = Command::new("dnsmasq");
+    cmd.arg("--no-daemon")
         .arg(format!("--interface={tap_name}"))
-        .arg("--dhcp-range=10.0.0.2,10.0.0.10,255.255.255.0")
-        .arg("--dhcp-option=3,10.0.0.1") // gateway
+        .arg(range)
+        .args(options)
         .arg("--dhcp-rapid-commit") // init's DHCP client uses Rapid Commit
         .arg("--no-ping") // skip ARP probe delay before assigning
         .arg(format!("--dhcp-leasefile={}", lease_file.display()))
@@ -157,7 +169,15 @@ fn start_dhcp_server(tap_name: &str, test_setup: &TestSetup) -> anyhow::Result<(
         .arg("--except-interface=lo")
         .arg("--port=0") // disable DNS, we only need DHCP
         .arg("--no-resolv")
-        .arg("--no-hosts")
+        .arg("--no-hosts");
+    if log_dhcp {
+        cmd.arg("--log-dhcp").arg(format!(
+            "--log-facility={}",
+            test_setup.tmp_dir.join("dnsmasq.log").display()
+        ));
+    }
+
+    let child = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -174,14 +194,50 @@ fn start_dhcp_server(tap_name: &str, test_setup: &TestSetup) -> anyhow::Result<(
     anyhow::bail!("dnsmasq did not start in time");
 }
 
+/// Lease time for the renewal test. dnsmasq enforces a two-minute minimum, so
+/// T1 (half of it) lands at 60s and the guest must run a little past that.
+const RENEW_LEASE_SECS: u32 = 120;
+
+/// Like `setup_backend`, but with a short lease and DHCP logging so a renewal
+/// can be observed from the host.
+pub(crate) fn setup_renew_backend(test_setup: &TestSetup) -> anyhow::Result<krun::NetDevice> {
+    setup_dhcp_backend(test_setup, Some(RENEW_LEASE_SECS), true, &[ROUTER_OPTION])
+}
+
 pub(crate) fn setup_backend(test_setup: &TestSetup) -> anyhow::Result<krun::NetDevice> {
+    setup_dhcp_backend(test_setup, None, false, &[ROUTER_OPTION])
+}
+
+pub(crate) fn setup_classless_backend(test_setup: &TestSetup) -> anyhow::Result<krun::NetDevice> {
+    setup_dhcp_backend(
+        test_setup,
+        Some(RENEW_LEASE_SECS),
+        true,
+        &[
+            // With Rapid Commit, DISCOVER gets the initial ACK and REQUEST gets the renewal.
+            "--dhcp-match=set:discover,53,1b",
+            "--dhcp-option-force=option:netmask,255.255.255.255",
+            "--dhcp-option-force=option:router,10.0.0.254",
+            "--dhcp-option-force=option:T1,5",
+            "--dhcp-option=tag:discover,option:classless-static-route,0.0.0.0/0,10.0.0.1,192.0.2.0/24,10.0.0.1",
+            "--dhcp-option=tag:!discover,option:classless-static-route,0.0.0.0/0,10.0.0.1,198.51.100.0/24,10.0.0.1",
+        ],
+    )
+}
+
+fn setup_dhcp_backend(
+    test_setup: &TestSetup,
+    lease_secs: Option<u32>,
+    log_dhcp: bool,
+    options: &[&str],
+) -> anyhow::Result<krun::NetDevice> {
     let tap_name = if let Ok(name) = std::env::var("LIBKRUN_TAP_NAME") {
         name
     } else {
         create_tap(DEFAULT_TAP_NAME)?;
         configure_host_interface(DEFAULT_TAP_NAME, HOST_IP, NETMASK)
             .map_err(|e| anyhow::anyhow!("Failed to configure TAP: {}", e))?;
-        start_dhcp_server(DEFAULT_TAP_NAME, test_setup)?;
+        start_dhcp_server(DEFAULT_TAP_NAME, test_setup, lease_secs, log_dhcp, options)?;
         DEFAULT_TAP_NAME.to_string()
     };
 

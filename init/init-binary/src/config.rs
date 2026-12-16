@@ -30,6 +30,12 @@ struct Mount {
     source: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Deserialize, Default)]
+struct ControlServerConfig {
+    vsock_port: u32,
+}
+
 #[derive(Deserialize, Default)]
 struct RawConfig {
     process: Option<ProcessConfig>,
@@ -47,6 +53,12 @@ struct RawConfig {
     entrypoint: Option<Vec<String>>,
     #[cfg(target_os = "linux")]
     mounts: Option<Vec<Mount>>,
+    #[cfg(target_os = "linux")]
+    dhcp: Option<bool>,
+    #[cfg(target_os = "linux")]
+    dhcp_renew: Option<bool>,
+    #[cfg(target_os = "linux")]
+    control_server: Option<ControlServerConfig>,
 }
 
 #[derive(Default)]
@@ -55,6 +67,12 @@ pub struct Config {
     pub workdir: Option<String>,
     #[cfg(target_os = "linux")]
     pub tmpfs: Option<String>,
+    #[cfg(target_os = "linux")]
+    pub dhcp: bool,
+    #[cfg(target_os = "linux")]
+    pub dhcp_renew: bool,
+    #[cfg(target_os = "linux")]
+    pub control_vsock_port: Option<u32>,
 }
 
 pub fn load(#[cfg(target_os = "linux")] is_mount_point: impl Fn(&str) -> bool) -> Config {
@@ -69,6 +87,11 @@ pub fn load(#[cfg(target_os = "linux")] is_mount_point: impl Fn(&str) -> bool) -
     let Ok(raw) = parse_file(&path) else {
         return Config::default();
     };
+
+    #[cfg(target_os = "linux")]
+    let dhcp = raw.dhcp.unwrap_or(false);
+    #[cfg(target_os = "linux")]
+    let dhcp_renew = raw.dhcp_renew.unwrap_or(false);
 
     // Extract Entrypoint before partially moving raw into process below.
     let entrypoint = raw.entrypoint.filter(|v| !v.is_empty());
@@ -122,6 +145,12 @@ pub fn load(#[cfg(target_os = "linux")] is_mount_point: impl Fn(&str) -> bool) -
         workdir,
         #[cfg(target_os = "linux")]
         tmpfs,
+        #[cfg(target_os = "linux")]
+        dhcp,
+        #[cfg(target_os = "linux")]
+        dhcp_renew,
+        #[cfg(target_os = "linux")]
+        control_vsock_port: raw.control_server.map(|s| s.vsock_port),
     }
 }
 
@@ -204,6 +233,14 @@ mod tests {
         assert_eq!(argv, Some(vec!["/ep.sh".into()]));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn control_server_port_is_parsed() {
+        let r = raw(r#"{"control_server": {"vsock_port": 1234}}"#);
+        assert_eq!(r.control_server.map(|s| s.vsock_port), Some(1234));
+        assert!(raw("{}").control_server.is_none());
+    }
+
     #[test]
     fn args_used_when_no_entrypoint() {
         let ep: Option<Vec<String>> = None;
@@ -218,5 +255,14 @@ mod tests {
             None => base,
         };
         assert_eq!(argv, Some(vec!["myapp".into()]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dhcp_flags_are_parsed() {
+        let r = raw(r#"{"dhcp": true, "dhcp_renew": true}"#);
+        assert_eq!(r.dhcp, Some(true));
+        assert_eq!(r.dhcp_renew, Some(true));
+        assert_eq!(raw(r#"{}"#).dhcp_renew, None);
     }
 }

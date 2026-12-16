@@ -157,6 +157,11 @@ pub fn mount_block_root_device() -> anyhow::Result<()> {
 
     fs::create_dir_all("/newroot").context("create /newroot")?;
 
+    // Keep the virtio-fs root reachable: once /newroot is moved over "/",
+    // the exit code ioctl can no longer go through "/" (see
+    // exec::set_exit_code). The descriptor stays open for init's lifetime.
+    crate::exec::keep_exit_code_fd();
+
     let fstype = env::var("KRUN_BLOCK_ROOT_FSTYPE").ok();
     let options = env::var("KRUN_BLOCK_ROOT_OPTIONS").ok();
 

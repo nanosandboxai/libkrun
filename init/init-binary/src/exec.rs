@@ -63,15 +63,43 @@ pub fn setup_redirects() {
     }
 }
 
+/// Descriptor on the initial virtio-fs root, opened before a block root
+/// device is pivoted over it.
+#[cfg(target_os = "linux")]
+static EXIT_CODE_FD: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn open_virtiofs_root() -> Option<std::os::fd::OwnedFd> {
+    let fs = statfs::statfs(Path::new("/")).ok()?;
+    if fs.filesystem_type() != FsType(VIRTIOFS_MAGIC as _) {
+        return None;
+    }
+    fcntl::open(
+        Path::new("/"),
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()
+}
+
+/// Remember the current root, if it is virtio-fs, as the target of the exit
+/// code ioctl. Called before the block root device replaces "/": afterwards
+/// "/" is the block device's filesystem and the VMM would never learn the
+/// workload's exit code.
+#[cfg(target_os = "linux")]
+pub fn keep_exit_code_fd() {
+    if let Some(fd) = open_virtiofs_root() {
+        let _ = EXIT_CODE_FD.set(fd);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn set_exit_code(code: i32) {
-    let Ok(fs) = statfs::statfs(Path::new("/")) else {
-        return;
-    };
-    if fs.filesystem_type() != FsType(VIRTIOFS_MAGIC as _) {
+    if let Some(fd) = EXIT_CODE_FD.get() {
+        unsafe { libc::ioctl(fd.as_raw_fd(), KRUN_EXIT_CODE_IOCTL as _, code) };
         return;
     }
-    if let Ok(fd) = fcntl::open(Path::new("/"), OFlag::O_RDONLY, Mode::empty()) {
+    if let Some(fd) = open_virtiofs_root() {
         unsafe { libc::ioctl(fd.as_raw_fd(), KRUN_EXIT_CODE_IOCTL as _, code) };
     }
 }
@@ -79,11 +107,18 @@ pub fn set_exit_code(code: i32) {
 #[cfg(not(target_os = "linux"))]
 pub fn set_exit_code(_code: i32) {}
 
-pub fn run_workload(argv: &[String]) -> ! {
-    // Match the C init which checked *env_init_pid1 == '1' (first-byte prefix),
-    // accepting "1", "10", "1\n", etc.  Exact equality with "1" would reject
-    // values that arrive with a trailing newline.
-    if env::var("KRUN_INIT_PID1").is_ok_and(|v| v.starts_with('1')) {
+// Match the C init which checked *env_init_pid1 == '1' (first-byte prefix),
+// accepting "1", "10", "1\n", etc.  Exact equality with "1" would reject
+// values that arrive with a trailing newline.
+pub fn workload_is_pid1() -> bool {
+    env::var("KRUN_INIT_PID1").is_ok_and(|v| v.starts_with('1'))
+}
+
+pub fn run_workload(
+    argv: &[String],
+    #[cfg(target_os = "linux")] control_server: Option<krun_init_common::server::Server>,
+) -> ! {
+    if workload_is_pid1() {
         exec_workload(argv);
     }
 
@@ -94,6 +129,12 @@ pub fn run_workload(argv: &[String]) -> ! {
         }
         Ok(ForkResult::Child) => exec_workload(argv),
         Ok(ForkResult::Parent { child }) => {
+            #[cfg(target_os = "linux")]
+            if let Some(server) = control_server
+                && let Err(e) = server.start(child.as_raw())
+            {
+                eprintln!("control server: {e}");
+            }
             let code = loop {
                 match wait::waitpid(None, None) {
                     Ok(WaitStatus::Exited(pid, c)) if pid == child => break c,

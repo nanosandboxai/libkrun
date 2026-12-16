@@ -21,16 +21,18 @@ use windows_sys::Win32::System::Hypervisor::{
     WHvCreateVirtualProcessor, WHvDeletePartition, WHvDeleteVirtualProcessor,
     WHvEmulatorCreateEmulator, WHvEmulatorDestroyEmulator, WHvEmulatorTryIoEmulation,
     WHvEmulatorTryMmioEmulation, WHvGetCapability, WHvGetVirtualProcessorRegisters, WHvMapGpaRange,
+    WHV_ADVISE_GPA_RANGE_POPULATE, WHV_ADVISE_GPA_RANGE_POPULATE_FLAGS, WHV_MEMORY_RANGE_ENTRY,
+    WHvAdviseGpaRange, WHvAdviseGpaRangeCodePopulate, WHvMemoryAccessWrite,
     WHvMapGpaRangeFlagExecute, WHvMapGpaRangeFlagRead, WHvMapGpaRangeFlagWrite,
     WHvPartitionPropertyCodeCpuidResultList, WHvPartitionPropertyCodeLocalApicEmulationMode,
     WHvPartitionPropertyCodeProcessorCount, WHvPartitionPropertyCodeProcessorFeaturesBanks,
     WHvPartitionPropertyCodeSyntheticProcessorFeaturesBanks, WHvRequestInterrupt,
     WHvRunVirtualProcessor, WHvRunVpExitReasonCanceled, WHvRunVpExitReasonInvalidVpRegisterValue,
     WHvRunVpExitReasonMemoryAccess, WHvRunVpExitReasonUnrecoverableException,
-    WHvRunVpExitReasonUnsupportedFeature, WHvRunVpExitReasonX64Cpuid, WHvRunVpExitReasonX64Halt,
-    WHvRunVpExitReasonX64InterruptWindow, WHvRunVpExitReasonX64IoPortAccess,
-    WHvRunVpExitReasonX64MsrAccess, WHvSetPartitionProperty, WHvSetVirtualProcessorRegisters,
-    WHvSetupPartition, WHvX64LocalApicEmulationModeXApic,
+    WHvRunVpExitReasonUnsupportedFeature, WHvRunVpExitReasonX64ApicEoi, WHvRunVpExitReasonX64Cpuid,
+    WHvRunVpExitReasonX64Halt, WHvRunVpExitReasonX64InterruptWindow,
+    WHvRunVpExitReasonX64IoPortAccess, WHvRunVpExitReasonX64MsrAccess, WHvSetPartitionProperty,
+    WHvSetVirtualProcessorRegisters, WHvSetupPartition, WHvX64LocalApicEmulationModeXApic,
     WHvX64RegisterDeliverabilityNotifications, WHvX64RegisterRax, WHvX64RegisterRbx,
     WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterRip,
 };
@@ -175,6 +177,8 @@ fn get_processor_features_banks() -> Result<WHV_PROCESSOR_FEATURES_BANKS, Error>
     }
 }
 
+const TSC_INVARIANT_SUPPORT: u64 = 1 << 1;
+
 // These are WHV_SYNTHETIC_PROCESSOR_FEATURES_BANKS bits, not the bit positions
 // returned to the guest in CPUID 0x40000003.EAX. WHP performs that translation.
 const WHP_HYPERVISOR_PRESENT: u64 = 1 << 0;
@@ -294,7 +298,7 @@ impl WhpVm {
     ///                           These properties can only be set before finalization.
     /// WHvSetupPartition — finalizes the partition. After this call, configuration is locked and you can start creating vCPUs.
     ///                     You cannot change the config (like processor count) after this call.
-    pub fn new(vcpu_count: u32) -> Result<Self, Error> {
+    pub fn new(vcpu_count: u32, invariant_tsc: bool) -> Result<Self, Error> {
         let handle = unsafe {
             let mut h: WHV_PARTITION_HANDLE = 0;
             let hr = WHvCreatePartition(&mut h);
@@ -306,7 +310,7 @@ impl WhpVm {
 
         let tsc_freq_hz = Self::detect_tsc_frequency();
 
-        if let Err(e) = Self::configure_partition(handle, vcpu_count, tsc_freq_hz) {
+        if let Err(e) = Self::configure_partition(handle, vcpu_count, tsc_freq_hz, invariant_tsc) {
             let _ = unsafe { WHvDeletePartition(handle) };
             return Err(e);
         }
@@ -319,6 +323,7 @@ impl WhpVm {
         handle: WHV_PARTITION_HANDLE,
         vcpu_count: u32,
         tsc_freq_hz: u64,
+        invariant_tsc: bool,
     ) -> Result<(), Error> {
         Self::set_property(handle, WHvPartitionPropertyCodeProcessorCount, |p| {
             p.ProcessorCount = vcpu_count;
@@ -332,10 +337,12 @@ impl WhpVm {
             },
         )?;
 
-        // Set invariant TSC support
-        // First we need to retrieve the processor features banks and re-set them with the invariant TSC support
-        // otherwise they get lost
         let processor_features_banks = get_processor_features_banks()?;
+        let invariant_tsc = invariant_tsc
+            && processor_features_banks.BanksCount >= 2
+            && unsafe {
+                processor_features_banks.Anonymous.AsUINT64[1] & TSC_INVARIANT_SUPPORT != 0
+            };
         if processor_features_banks.BanksCount >= 2 {
             Self::set_property(
                 handle,
@@ -343,8 +350,11 @@ impl WhpVm {
                 |p| {
                     p.ProcessorFeaturesBanks = processor_features_banks;
 
-                    unsafe {
-                        p.ProcessorFeaturesBanks.Anonymous.AsUINT64[1] |= 0x2; // TscInvariantSupport
+                    if !invariant_tsc {
+                        unsafe {
+                            p.ProcessorFeaturesBanks.Anonymous.AsUINT64[1] &=
+                                !TSC_INVARIANT_SUPPORT;
+                        }
                     }
                 },
             )?;
@@ -371,19 +381,14 @@ impl WhpVm {
             }
         }
 
-        let mut cpuid_results: Vec<WHV_X64_CPUID_RESULT> = Vec::new();
-
-        // invariant tsc
-        if processor_features_banks.BanksCount >= 2 {
-            cpuid_results.push(WHV_X64_CPUID_RESULT {
-                Function: 0x80000007,
-                Reserved: [0; 3],
-                Eax: 0,
-                Ebx: 0,
-                Ecx: 0,
-                Edx: 0x100, // bit 8 (Invariant TSC / nonstop_tsc)
-            });
-        }
+        let mut cpuid_results = vec![WHV_X64_CPUID_RESULT {
+            Function: 0x80000007,
+            Reserved: [0; 3],
+            Eax: 0,
+            Ebx: 0,
+            Ecx: 0,
+            Edx: u32::from(invariant_tsc) << 8,
+        }];
 
         // Standard Intel CPUID leaves (Intel's SDM Vol. 2A)
         if tsc_freq_hz > 0 {
@@ -409,18 +414,16 @@ impl WhpVm {
             });
         }
 
-        if !cpuid_results.is_empty() {
-            let hr = unsafe {
-                WHvSetPartitionProperty(
-                    handle,
-                    WHvPartitionPropertyCodeCpuidResultList,
-                    cpuid_results.as_ptr().cast(),
-                    (cpuid_results.len() * mem::size_of::<WHV_X64_CPUID_RESULT>()) as u32,
-                )
-            };
-            if hr != S_OK {
-                return Err(Error::SetPartitionProperty(hr));
-            }
+        let hr = unsafe {
+            WHvSetPartitionProperty(
+                handle,
+                WHvPartitionPropertyCodeCpuidResultList,
+                cpuid_results.as_ptr().cast(),
+                (cpuid_results.len() * mem::size_of::<WHV_X64_CPUID_RESULT>()) as u32,
+            )
+        };
+        if hr != S_OK {
+            return Err(Error::SetPartitionProperty(hr));
         }
 
         let hr = unsafe { WHvSetupPartition(handle) };
@@ -569,7 +572,55 @@ impl WhpVm {
         if hr != S_OK {
             Err(Error::MapGpaRange(hr))
         } else {
+            self.populate_edges(guest_start_addr, size);
             Ok(())
+        }
+    }
+
+    /// Populates the guest-physical mappings at both ends of a RAM range
+    /// before the guest runs: the low end holds the kernel and its early
+    /// allocations, the high end the page structures (memblock allocates
+    /// top-down). Without this every page the booting kernel touches first
+    /// costs a hypervisor fault, which made boot grow by about 0.5 s per GiB
+    /// of guest RAM (much more under nested virtualization). Each end is
+    /// max(64 MiB, size / 32), enough for the `struct page` array of the
+    /// whole guest (1/64 of RAM). Best effort: a failure only costs speed.
+    /// `KRUN_WHP_POPULATE=0` turns it off.
+    fn populate_edges(&self, guest_start_addr: u64, size: u64) {
+        if std::env::var("KRUN_WHP_POPULATE").is_ok_and(|v| v == "0") {
+            return;
+        }
+        let n = (64u64 << 20).max(size / 32).min(size / 2) & !0xFFF;
+        if n == 0 {
+            return;
+        }
+        let ranges = [
+            WHV_MEMORY_RANGE_ENTRY {
+                GuestAddress: guest_start_addr,
+                SizeInBytes: n,
+            },
+            WHV_MEMORY_RANGE_ENTRY {
+                GuestAddress: guest_start_addr + size - n,
+                SizeInBytes: n,
+            },
+        ];
+        let advice = WHV_ADVISE_GPA_RANGE_POPULATE {
+            // Prefetch: bring the pages in now.
+            Flags: WHV_ADVISE_GPA_RANGE_POPULATE_FLAGS { AsUINT32: 1 },
+            AccessType: WHvMemoryAccessWrite,
+        };
+        let hr = unsafe {
+            WHvAdviseGpaRange(
+                self.handle,
+                ranges.as_ptr(),
+                ranges.len() as u32,
+                WHvAdviseGpaRangeCodePopulate,
+                &advice as *const _ as *const c_void,
+                mem::size_of::<WHV_ADVISE_GPA_RANGE_POPULATE>() as u32,
+            )
+        };
+        if hr != S_OK {
+            debug!("WHvAdviseGpaRange(populate) failed: HRESULT 0x{hr:08x}");
         }
     }
 
@@ -755,6 +806,7 @@ pub enum VcpuExitReason {
     UnrecoverableException,
     InvalidVpRegisterValue,
     UnsupportedFeature,
+    ApicEoi,
     Unknown(u32),
 }
 
@@ -1023,6 +1075,7 @@ impl WhpVcpu {
             WHvRunVpExitReasonUnrecoverableException => VcpuExitReason::UnrecoverableException,
             WHvRunVpExitReasonInvalidVpRegisterValue => VcpuExitReason::InvalidVpRegisterValue,
             WHvRunVpExitReasonUnsupportedFeature => VcpuExitReason::UnsupportedFeature,
+            WHvRunVpExitReasonX64ApicEoi => VcpuExitReason::ApicEoi,
             _ => VcpuExitReason::Unknown(ctx.ExitReason as u32),
         }
     }

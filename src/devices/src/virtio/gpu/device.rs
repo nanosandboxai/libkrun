@@ -1,17 +1,19 @@
 use std::io::Write;
+use std::mem::size_of;
+use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 use crossbeam_channel::Sender;
-use vm_memory::{ByteValued, GuestMemoryMmap};
+use vm_memory::{ByteValued, GuestMemoryMmap, GuestRegionMmap};
 
 use super::super::{
-    ActivateError, ActivateResult, DeviceQueue, DeviceState, QueueConfig, VirtioDevice,
+    ActivateError, ActivateResult, DeviceQueue, DeviceShm, DeviceState, QueueConfig, VirtioDevice,
     VirtioShmRegion, fs::ExportTable,
 };
 use super::defs;
 use super::defs::uapi;
 use super::defs::uapi::virtio_gpu_config;
-use super::virtio_gpu::virgl_flags_to_capsets;
+use super::virtio_gpu::GpuBackendConfig;
 use super::worker::Worker;
 use crate::display::DisplayInfo;
 use crate::virtio::InterruptTransport;
@@ -36,8 +38,9 @@ pub struct Gpu {
     pub(crate) avail_features: u64,
     pub(crate) acked_features: u64,
     pub(crate) device_state: DeviceState,
-    shm_region: Option<VirtioShmRegion>,
-    virgl_flags: u32,
+    shm_region: Option<DeviceShm>,
+    num_capsets: u32,
+    backend_config: Option<GpuBackendConfig>,
     #[cfg(target_os = "macos")]
     map_sender: Sender<WorkerMessage>,
     export_table: Option<ExportTable>,
@@ -48,7 +51,7 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(
-        virgl_flags: u32,
+        backend_config: GpuBackendConfig,
         displays: Box<[DisplayInfo]>,
         display_backend: DisplayBackend<'static>,
         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
@@ -58,7 +61,8 @@ impl Gpu {
             acked_features: 0,
             device_state: DeviceState::Inactive,
             shm_region: None,
-            virgl_flags,
+            num_capsets: backend_config.capset_mask.count_ones(),
+            backend_config: Some(backend_config),
             #[cfg(target_os = "macos")]
             map_sender,
             export_table: None,
@@ -74,9 +78,15 @@ impl Gpu {
         defs::GPU_DEV_ID
     }
 
+    /// Configure an externally owned SHM window. The caller must keep the
+    /// mapping alive while the device and its worker can access it.
     pub fn set_shm_region(&mut self, shm_region: VirtioShmRegion) {
         debug!("virtio_gpu: set_shm_region");
-        self.shm_region = Some(shm_region);
+        self.shm_region = Some(shm_region.into());
+    }
+
+    pub fn set_shm_mapping(&mut self, mapping: Arc<GuestRegionMmap>) {
+        self.shm_region = Some(mapping.into());
     }
 
     pub fn set_export_table(&mut self, export_table: ExportTable) {
@@ -164,12 +174,16 @@ impl VirtioDevice for Gpu {
         &QUEUE_CONFIG
     }
 
+    fn config_len(&self) -> Option<u32> {
+        Some(size_of::<virtio_gpu_config>() as u32)
+    }
+
     fn read_config(&self, offset: u64, mut data: &mut [u8]) {
         let config = virtio_gpu_config {
             events_read: 0,
             events_clear: 0,
             num_scanouts: self.displays.len() as u32,
-            num_capsets: virgl_flags_to_capsets(self.virgl_flags).count_ones(),
+            num_capsets: self.num_capsets,
             blob_alignment: self.blob_alignment,
         };
 
@@ -213,20 +227,24 @@ impl VirtioDevice for Gpu {
             None => panic!("virtio_gpu: missing SHM region"),
         };
 
+        let backend_config = self
+            .backend_config
+            .take()
+            .ok_or(ActivateError::BadActivate)?;
+
         // cursor queue not used by worker
         let worker = Worker::new(
             control_q,
             mem.clone(),
             interrupt.clone(),
             shm_region,
-            self.virgl_flags,
             #[cfg(target_os = "macos")]
             self.map_sender.clone(),
             self.export_table.take(),
             self.displays.clone(),
             self.display_backend,
         );
-        worker.run();
+        worker.run(backend_config);
 
         self.device_state = DeviceState::Activated(mem, interrupt);
 
@@ -239,7 +257,7 @@ impl VirtioDevice for Gpu {
 
     fn shm_region(&self) -> Option<&VirtioShmRegion> {
         debug!("virtio_gpu: GET_shm_region");
-        self.shm_region.as_ref()
+        self.shm_region.as_ref().map(|shm| &shm.region)
     }
 }
 
@@ -252,7 +270,7 @@ mod tests {
     #[test]
     fn blob_alignment_offered() {
         let gpu = Gpu::new(
-            0,
+            GpuBackendConfig::default(),
             Box::new([]),
             NoopDisplayBackend::into_display_backend(None),
             #[cfg(target_os = "macos")]

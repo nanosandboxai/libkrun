@@ -1,23 +1,145 @@
 //! Common utilities used by multiple tests.
 
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 use std::fs::{self, create_dir};
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
+use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Write, pipe};
+#[cfg(all(windows, feature = "static-linking"))]
+use std::mem;
+#[cfg(unix)]
 use std::os::fd::AsFd;
-use std::path::{Path, PathBuf};
+#[cfg(all(windows, feature = "static-linking"))]
+use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle;
+#[cfg(all(windows, feature = "static-linking"))]
+use std::os::windows::io::AsRawHandle;
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
+use std::thread;
 
 use anyhow::Context;
+#[cfg(all(unix, feature = "dynamic-linking"))]
+use krun::DeviceManager;
+#[cfg(all(windows, feature = "static-linking"))]
+use windows_sys::Wdk::Storage::FileSystem::{NtSetEaFile, RtlNtStatusToDosErrorNoTeb};
+#[cfg(all(windows, feature = "static-linking"))]
+use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_EA;
+#[cfg(all(windows, feature = "static-linking"))]
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 use crate::TestSetup;
 
-fn copy_guest_agent(dir: &Path) -> anyhow::Result<()> {
-    let path = std::env::var_os("KRUN_TEST_GUEST_AGENT_PATH")
-        .context("KRUN_TEST_GUEST_AGENT_PATH env variable not set")?;
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
+pub struct ConsoleTestPort {
+    input: PipeReader,
+    output: PipeWriter,
+}
 
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
+impl ConsoleTestPort {
+    pub fn new() -> io::Result<Self> {
+        let (input, mut writer) = pipe()?;
+        let (reader, output) = pipe()?;
+        thread::spawn(move || {
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                let response = line.replace("PING", "PONG");
+                writer.write_all(response.as_bytes()).unwrap();
+                writer.flush().unwrap();
+                line.clear();
+            }
+        });
+        Ok(Self { input, output })
+    }
+
+    pub fn add_to<'a>(
+        &'a self,
+        builder: &mut krun::ConsoleBuilder<'a>,
+        name: &str,
+        term_size: Option<&krun::TermSize>,
+    ) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        let (input, output) = (self.input.as_fd(), self.output.as_fd());
+        #[cfg(windows)]
+        let (input, output) = (self.input.as_handle(), self.output.as_handle());
+        builder
+            .add_inout_port(name, Some(input), Some(output), term_size)
+            .map_err(|err| anyhow::anyhow!("add_inout_port {name}: {err:?}"))?;
+        Ok(())
+    }
+}
+
+pub fn guest_agent_path() -> anyhow::Result<PathBuf> {
+    std::env::var_os("KRUN_TEST_GUEST_AGENT_PATH")
+        .map(PathBuf::from)
+        .context("KRUN_TEST_GUEST_AGENT_PATH env variable not set")
+}
+
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
+fn copy_guest_agent(dir: &Path) -> anyhow::Result<()> {
     let output_path = dir.join("guest-agent");
-    fs::copy(path, output_path).context("Failed to copy executable into vm")?;
+    fs::copy(guest_agent_path()?, &output_path).context("Failed to copy executable into vm")?;
+    #[cfg(windows)]
+    {
+        // The Windows passthrough reports regular files without stored metadata as
+        // mode 0644, which the guest cannot execute. Store the agent's owner and mode
+        // in the WSL metadata extended attributes the passthrough reads.
+        set_wsl_metadata(&output_path, 0, 0, 0o100755)
+            .context("Failed to set the guest-agent WSL metadata")?;
+    }
+    Ok(())
+}
+
+/// Set the `$LXUID`, `$LXGID` and `$LXMOD` extended attributes of the entry at `path`.
+#[cfg(all(windows, feature = "static-linking"))]
+fn set_wsl_metadata(path: &Path, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_EA)
+        .open(path)?;
+    let attributes = [(b"$LXUID", uid), (b"$LXGID", gid), (b"$LXMOD", mode)];
+
+    // A FILE_FULL_EA_INFORMATION list: each entry is NextEntryOffset, Flags, EaNameLength,
+    // EaValueLength, the NUL-terminated name and the value, padded to 4 bytes but the last.
+    let mut buf = Vec::new();
+    for (i, (name, value)) in attributes.iter().enumerate() {
+        let start = buf.len();
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.push(0);
+        buf.push(name.len() as u8);
+        buf.extend_from_slice(&(size_of::<u32>() as u16).to_le_bytes());
+        buf.extend_from_slice(*name);
+        buf.push(0);
+        buf.extend_from_slice(&value.to_le_bytes());
+        if i + 1 < attributes.len() {
+            buf.resize(buf.len().next_multiple_of(4), 0);
+            let next = (buf.len() - start) as u32;
+            buf[start..start + 4].copy_from_slice(&next.to_le_bytes());
+        }
+    }
+
+    let mut iosb: IO_STATUS_BLOCK = unsafe { mem::zeroed() };
+    let status = unsafe {
+        NtSetEaFile(
+            file.as_raw_handle(),
+            &mut iosb,
+            buf.as_ptr().cast(),
+            buf.len() as u32,
+        )
+    };
+    if status < 0 {
+        let code = unsafe { RtlNtStatusToDosErrorNoTeb(status) };
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
     Ok(())
 }
 
 /// Creates the root filesystem directory and copies the guest agent into it.
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 pub fn setup_rootfs(test_setup: &TestSetup) -> anyhow::Result<PathBuf> {
     let root_dir = test_setup.tmp_dir.join("rootfs");
     if !root_dir.exists() {
@@ -37,35 +159,13 @@ pub fn build_init_config(test_case: &str, guest_env: &[&str]) -> krun_init::Conf
 }
 
 /// Sets up the root filesystem, builds a VM, and enters it.
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 pub fn setup_and_run(num_cpus: u8, ram_mib: u32, test_setup: TestSetup) -> anyhow::Result<()> {
     setup_and_run_with_env(num_cpus, ram_mib, test_setup, &[])
 }
 
-#[cfg(feature = "dynamic-linking")]
-use std::sync::OnceLock;
-
-#[cfg(feature = "dynamic-linking")]
-use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
-
-#[cfg(feature = "dynamic-linking")]
-static LIBKRUN: OnceLock<Library> = OnceLock::new();
-
-/// Load libkrun (dlopen in ffi mode) and initialize logging.
+/// Initialize libkrun logging.
 pub fn init_krun() -> anyhow::Result<()> {
-    #[cfg(feature = "dynamic-linking")]
-    LIBKRUN.get_or_init(|| {
-        let name = if cfg!(target_os = "macos") {
-            "libkrun.dylib"
-        } else {
-            "libkrun.so"
-        };
-        unsafe { Library::open(Some(name), RTLD_NOW | RTLD_GLOBAL) }
-            .expect("failed to dlopen libkrun")
-    });
-
-    #[cfg(feature = "dynamic-linking")]
-    require_vm_symbols().context("failed to load core VM symbols")?;
-
     krun::init_log(
         None,
         krun::LogLevel::Trace,
@@ -76,70 +176,13 @@ pub fn init_krun() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Load core VM symbols. Safe to call multiple times.
-/// In static mode this is a no-op (if it compiles, symbols are available).
-#[cfg(feature = "dynamic-linking")]
-pub fn require_vm_symbols() -> Result<(), libloading::Error> {
-    LIBKRUN.get_or_init(|| {
-        let name = if cfg!(target_os = "macos") {
-            "libkrun.dylib"
-        } else {
-            "libkrun.so"
-        };
-        unsafe { Library::open(Some(name), RTLD_NOW | RTLD_GLOBAL) }
-            .expect("failed to dlopen libkrun")
-    });
-    use krun::Symbol::*;
-    krun::require(
-        None,
-        &[
-            KrunInitLog,
-            KrunFsDeviceNew,
-            KrunFsDeviceNewReadOnly,
-            KrunFsDeviceNewNull,
-            KrunFsDeviceDestroy,
-            KrunFsDeviceSetOverlay,
-            KrunFsOverlayNew,
-            KrunFsOverlayDestroy,
-            KrunFsOverlayAddFile,
-            KrunFsOverlayAddDir,
-            KrunPayloadLoadKrunfw,
-            KrunPayloadDestroy,
-            KrunPayloadAppendCmdline,
-            KrunConsoleDeviceBuilder,
-            KrunConsoleDeviceDestroy,
-            KrunConsoleBuilderDestroy,
-            KrunConsoleBuilderAddDefaultConsole,
-            KrunConsoleBuilderBuild,
-            KrunMmioDeviceManagerNew,
-            KrunMmioDeviceManagerDestroy,
-            KrunMmioDeviceManagerAdd,
-            KrunVmmBuilderNew,
-            KrunVmmBuilderDestroy,
-            KrunVmmBuilderVcpus,
-            KrunVmmBuilderRamMib,
-            KrunVmmBuilderPayload,
-            KrunVmmBuilderDevices,
-            KrunVmmBuilderBuild,
-            KrunVmmDestroy,
-            KrunVmmRun,
-            KrunBalloonDeviceNew,
-            KrunBalloonDeviceDestroy,
-            KrunRngDeviceNew,
-            KrunRngDeviceDestroy,
-            KrunErrorPayload,
-            KrunErrorDestroy,
-        ],
-    )
-}
-
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 pub fn setup_and_run_with_env(
     num_cpus: u8,
     ram_mib: u32,
     test_setup: TestSetup,
     guest_env: &[&str],
 ) -> anyhow::Result<()> {
-    init_krun()?;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
@@ -165,6 +208,7 @@ pub fn setup_and_run_with_env(
 /// Returns a device manager and payload ready for the test to add extra devices
 /// (vsock, block, net, etc.) before passing to `build_and_run()`.
 /// Create a base init config builder for the given test case.
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 pub fn init_config_builder(test_setup: &TestSetup, guest_env: &[&str]) -> krun_init::Builder {
     krun_init::Config::builder()
         .args(&["/guest-agent", &test_setup.test_case])
@@ -172,6 +216,7 @@ pub fn init_config_builder(test_setup: &TestSetup, guest_env: &[&str]) -> krun_i
         .env(guest_env)
 }
 
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 pub fn setup_standard_devices<'a>(
     test_setup: &'a TestSetup,
     init_config: &'a krun_init::Config,
@@ -184,12 +229,40 @@ pub fn setup_standard_devices<'a>(
 
 /// Build standard devices from a pre-configured init config builder.
 /// Caller can customize the builder (e.g. `.dhcp(true)`) before passing it.
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 pub fn setup_standard_devices_from<'a>(
     test_setup: &'a TestSetup,
     init_config: &'a krun_init::Config,
     stdin: &'a std::io::Stdin,
     stdout: &'a std::io::Stdout,
     stderr: &'a std::io::Stderr,
+) -> anyhow::Result<(krun::MmioDeviceManager<'a>, krun::Payload)> {
+    setup_standard_devices_inner(test_setup, init_config, stdin, stdout, stderr, None)
+}
+
+/// Like `setup_standard_devices`, for an init config with a control socket:
+/// the config is applied together with `vsock`, which gets the port mapping.
+/// The caller still adds `vsock` to the returned device manager.
+#[cfg(unix)]
+pub fn setup_standard_devices_with_vsock<'a>(
+    test_setup: &'a TestSetup,
+    init_config: &'a krun_init::Config,
+    stdin: &'a std::io::Stdin,
+    stdout: &'a std::io::Stdout,
+    stderr: &'a std::io::Stderr,
+    vsock: &mut krun::VsockDevice,
+) -> anyhow::Result<(krun::MmioDeviceManager<'a>, krun::Payload)> {
+    setup_standard_devices_inner(test_setup, init_config, stdin, stdout, stderr, Some(vsock))
+}
+
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
+fn setup_standard_devices_inner<'a>(
+    test_setup: &'a TestSetup,
+    init_config: &'a krun_init::Config,
+    stdin: &'a std::io::Stdin,
+    stdout: &'a std::io::Stdout,
+    stderr: &'a std::io::Stderr,
+    vsock: Option<&mut krun::VsockDevice>,
 ) -> anyhow::Result<(krun::MmioDeviceManager<'a>, krun::Payload)> {
     let root_dir = setup_rootfs(test_setup)?;
 
@@ -198,17 +271,40 @@ pub fn setup_standard_devices_from<'a>(
     let mut payload =
         krun::Payload::load_krunfw().map_err(|e| anyhow::anyhow!("load_krunfw: {e:?}"))?;
     let mut overlay = krun::FsOverlay::new();
-    init_config
-        .apply(&mut overlay, &mut payload)
-        .map_err(|e| anyhow::anyhow!("Config::apply: {e}"))?;
+    #[cfg(unix)]
+    match vsock {
+        Some(vsock) => init_config
+            .apply_with_vsock(&mut overlay, &mut payload, vsock)
+            .map_err(|e| anyhow::anyhow!("Config::apply_with_vsock: {e}"))?,
+        None => init_config
+            .apply(&mut overlay, &mut payload)
+            .map_err(|e| anyhow::anyhow!("Config::apply: {e}"))?,
+    }
+    #[cfg(not(unix))]
+    {
+        // apply_with_vsock is unix-only; no Windows caller passes a control socket.
+        let _ = vsock;
+        init_config
+            .apply(&mut overlay, &mut payload)
+            .map_err(|e| anyhow::anyhow!("Config::apply: {e}"))?;
+    }
     rootfs.set_overlay(overlay);
 
     let mut console_builder = krun::ConsoleDevice::builder();
+    #[cfg(unix)]
     console_builder
         .add_default_console(
             Some(stdin.as_fd()),
             Some(stdout.as_fd()),
             Some(stderr.as_fd()),
+        )
+        .map_err(|e| anyhow::anyhow!("add_default_console: {e:?}"))?;
+    #[cfg(windows)]
+    console_builder
+        .add_default_console(
+            Some(stdin.as_handle()),
+            Some(stdout.as_handle()),
+            Some(stderr.as_handle()),
         )
         .map_err(|e| anyhow::anyhow!("add_default_console: {e:?}"))?;
     let console = console_builder
@@ -226,6 +322,7 @@ pub fn setup_standard_devices_from<'a>(
 
 /// Build a VM with the given rootfs device and payload, add a default console,
 /// and run it. Does not return.
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 pub fn build_and_run<'a>(
     num_cpus: u8,
     ram_mib: u32,
@@ -236,11 +333,20 @@ pub fn build_and_run<'a>(
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
     let mut console_builder = krun::ConsoleDevice::builder();
+    #[cfg(unix)]
     console_builder
         .add_default_console(
             Some(stdin.as_fd()),
             Some(stdout.as_fd()),
             Some(stderr.as_fd()),
+        )
+        .map_err(|e| anyhow::anyhow!("add_default_console: {e:?}"))?;
+    #[cfg(windows)]
+    console_builder
+        .add_default_console(
+            Some(stdin.as_handle()),
+            Some(stdout.as_handle()),
+            Some(stderr.as_handle()),
         )
         .map_err(|e| anyhow::anyhow!("add_default_console: {e:?}"))?;
     let console = console_builder

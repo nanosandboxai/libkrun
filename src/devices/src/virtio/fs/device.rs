@@ -2,6 +2,7 @@
 use crossbeam_channel::Sender;
 use std::cmp;
 use std::io::Write;
+use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -11,19 +12,21 @@ use utils::eventfd::{EFD_NONBLOCK, EventFd};
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
 use virtio_bindings::{virtio_config::VIRTIO_F_VERSION_1, virtio_ring::VIRTIO_RING_F_EVENT_IDX};
-use vm_memory::{ByteValued, GuestMemoryMmap};
+use vm_memory::{ByteValued, GuestMemoryMmap, GuestRegionMmap};
 
 use super::super::{
-    ActivateError, ActivateResult, DeviceQueue, DeviceState, FsError, QueueConfig, VirtioDevice,
-    VirtioShmRegion,
+    ActivateError, ActivateResult, DeviceQueue, DeviceShm, DeviceState, FsError, QueueConfig,
+    VirtioDevice, VirtioShmRegion,
 };
 use super::ExportTable;
 use super::passthrough;
 use super::virtual_entry::VirtualDirEntry;
 use super::worker::FsWorker;
-use super::{defs, defs::uapi};
+use super::{CachePolicy, PermissionSemantics, defs, defs::uapi};
 use crate::virtio::InterruptTransport;
-use crate::virtio::passthrough::PermissionSemantics;
+
+// The passthrough backends' default attribute timeout.
+const DEFAULT_ATTR_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Copy, Clone)]
 #[repr(C, packed)]
@@ -49,7 +52,9 @@ pub struct Fs {
     device_state: DeviceState,
     config: VirtioFsConfig,
     allow_idmap: bool,
-    shm_region: Option<VirtioShmRegion>,
+    // Attribute timeout restored when switching back to LinuxComplete.
+    cached_attr_timeout: Duration,
+    shm_region: Option<DeviceShm>,
     passthrough_cfg: Option<passthrough::Config>,
     read_only: bool,
     virtual_entries: Vec<VirtualDirEntry<'static>>,
@@ -76,29 +81,20 @@ impl Fs {
         config.tag[..tag.len()].copy_from_slice(tag.as_slice());
         config.num_request_queues = 1;
 
-        let attr_timeout = if matches!(semantics, PermissionSemantics::LinuxSimplified) {
-            // As uid/gid are context-dependent, attributes can't be cached.
-            Duration::from_secs(0)
-        } else {
-            // The value defined as default in virtio-fs.
-            Duration::from_secs(5)
-        };
-
         let fs_cfg = shared_dir.map(|root_dir| passthrough::Config {
             root_dir,
-            semantics,
-            attr_timeout,
             ..Default::default()
         });
 
         let allow_idmap = matches!(semantics, PermissionSemantics::LinuxComplete);
 
-        Ok(Fs {
+        let mut fs = Fs {
             avail_features,
             acked_features: 0,
             device_state: DeviceState::Inactive,
             config,
             allow_idmap,
+            cached_attr_timeout: DEFAULT_ATTR_TIMEOUT,
             shm_region: None,
             passthrough_cfg: fs_cfg,
             read_only,
@@ -108,15 +104,103 @@ impl Fs {
             exit_code,
             #[cfg(target_os = "macos")]
             map_sender: None,
-        })
+        };
+        if !fs.set_permission_semantics(semantics) && fs.passthrough_cfg.is_some() {
+            return Err(FsError::UnsupportedPermissionSemantics);
+        }
+        Ok(fs)
     }
 
     pub fn id(&self) -> &str {
         defs::FS_DEV_ID
     }
 
+    /// Configure an externally owned SHM window. The caller must keep the
+    /// mapping alive while the device and its worker can access it.
     pub fn set_shm_region(&mut self, shm_region: VirtioShmRegion) {
-        self.shm_region = Some(shm_region);
+        self.shm_region = Some(shm_region.into());
+    }
+
+    pub fn set_shm_mapping(&mut self, mapping: Arc<GuestRegionMmap>) {
+        self.shm_region = Some(mapping.into());
+    }
+
+    pub fn set_permission_semantics(&mut self, semantics: PermissionSemantics) -> bool {
+        if cfg!(target_os = "linux") && matches!(semantics, PermissionSemantics::LinuxSimplified) {
+            return false;
+        }
+        if cfg!(not(any(target_os = "macos", target_os = "linux")))
+            && matches!(semantics, PermissionSemantics::LinuxSimplifiedFixedOwner)
+        {
+            return false;
+        }
+        let Some(cfg) = self.passthrough_cfg.as_mut() else {
+            return false;
+        };
+        let complete = matches!(semantics, PermissionSemantics::LinuxComplete);
+        cfg.semantics = semantics;
+        // Requester ownership is context-dependent, so attributes cannot be cached.
+        cfg.attr_timeout = if matches!(semantics, PermissionSemantics::LinuxSimplified) {
+            Duration::ZERO
+        } else {
+            self.cached_attr_timeout
+        };
+        cfg.xattr = complete;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            cfg.fixed_owner = None;
+        }
+        self.allow_idmap = complete;
+        true
+    }
+
+    /// Sets the owner that `LinuxSimplifiedFixedOwner` reports; fails in any other mode.
+    pub fn set_fixed_owner(&mut self, uid: u32, gid: u32) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(cfg) = self.passthrough_cfg.as_mut()
+            && matches!(
+                cfg.semantics,
+                PermissionSemantics::LinuxSimplifiedFixedOwner
+            )
+        {
+            cfg.fixed_owner = Some((uid, gid));
+            return true;
+        }
+        let _ = (uid, gid);
+        false
+    }
+
+    /// Whether the device is in `LinuxSimplifiedFixedOwner` mode with no owner set.
+    pub fn lacks_fixed_owner(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(cfg) = self.passthrough_cfg.as_ref() {
+            return matches!(
+                cfg.semantics,
+                PermissionSemantics::LinuxSimplifiedFixedOwner
+            ) && cfg.fixed_owner.is_none();
+        }
+        false
+    }
+
+    pub fn set_cache_policy(&mut self, policy: CachePolicy) -> bool {
+        let Some(cfg) = self.passthrough_cfg.as_mut() else {
+            return false;
+        };
+        cfg.cache_policy = policy;
+        true
+    }
+
+    pub fn set_cache_timeouts(&mut self, entry_timeout: Duration, attr_timeout: Duration) -> bool {
+        let Some(cfg) = self.passthrough_cfg.as_mut() else {
+            return false;
+        };
+        cfg.entry_timeout = entry_timeout;
+        self.cached_attr_timeout = attr_timeout;
+        // Requester ownership is context-dependent, so attributes stay uncached.
+        if !matches!(cfg.semantics, PermissionSemantics::LinuxSimplified) {
+            cfg.attr_timeout = attr_timeout;
+        }
+        true
     }
 
     pub fn set_export_table(&mut self, export_table: ExportTable) -> u64 {
@@ -171,6 +255,10 @@ impl VirtioDevice for Fs {
 
     fn queue_config(&self) -> &[QueueConfig] {
         &defs::QUEUE_CONFIG
+    }
+
+    fn config_len(&self) -> Option<u32> {
+        Some(size_of::<VirtioFsConfig>() as u32)
     }
 
     fn read_config(&self, offset: u64, mut data: &mut [u8]) {
@@ -244,7 +332,7 @@ impl VirtioDevice for Fs {
     }
 
     fn shm_region(&self) -> Option<&VirtioShmRegion> {
-        self.shm_region.as_ref()
+        self.shm_region.as_ref().map(|shm| &shm.region)
     }
 
     fn reset(&mut self) -> bool {
@@ -256,5 +344,275 @@ impl VirtioDevice for Fs {
         }
         self.device_state = DeviceState::Inactive;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filesystem(shared_dir: Option<String>) -> Fs {
+        Fs::new(
+            "shared".to_owned(),
+            PermissionSemantics::LinuxComplete,
+            shared_dir,
+            Arc::new(AtomicI32::new(0)),
+            false,
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn permission_changes_update_ownership_caching_and_idmap_support() {
+        let mut fs = filesystem(Some("/".to_owned()));
+        for semantics in [
+            PermissionSemantics::LinuxSimplified,
+            PermissionSemantics::LinuxComplete,
+        ] {
+            assert!(fs.set_permission_semantics(semantics));
+            let cfg = fs.passthrough_cfg.as_ref().unwrap();
+            if matches!(semantics, PermissionSemantics::LinuxComplete) {
+                assert!(matches!(cfg.semantics, PermissionSemantics::LinuxComplete));
+                assert_eq!(cfg.attr_timeout, Duration::from_secs(5));
+                assert!(cfg.xattr);
+                assert!(fs.allow_idmap);
+            } else {
+                assert!(matches!(
+                    cfg.semantics,
+                    PermissionSemantics::LinuxSimplified
+                ));
+                assert_eq!(cfg.attr_timeout, Duration::ZERO);
+                assert!(!cfg.xattr);
+                assert!(!fs.allow_idmap);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn fixed_owner_semantics_keep_attributes_cacheable() {
+        let mut fs = filesystem(Some("/".to_owned()));
+        assert!(fs.set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner));
+        assert!(fs.lacks_fixed_owner());
+        assert!(fs.set_fixed_owner(1234, 5678));
+        assert!(!fs.lacks_fixed_owner());
+        let cfg = fs.passthrough_cfg.as_ref().unwrap();
+        assert_eq!(cfg.fixed_owner, Some((1234, 5678)));
+        assert_eq!(cfg.attr_timeout, Duration::from_secs(5));
+        assert!(!cfg.xattr);
+        assert!(!fs.allow_idmap);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn fixed_owner_is_rejected_in_other_semantics() {
+        let mut fs = filesystem(Some("/".to_owned()));
+        let other_semantics: &[PermissionSemantics] = if cfg!(target_os = "linux") {
+            &[PermissionSemantics::LinuxComplete]
+        } else {
+            &[
+                PermissionSemantics::LinuxComplete,
+                PermissionSemantics::LinuxSimplified,
+            ]
+        };
+        for &semantics in other_semantics {
+            assert!(fs.set_permission_semantics(semantics));
+            assert!(!fs.set_fixed_owner(1234, 5678));
+            assert!(!fs.lacks_fixed_owner());
+            assert_eq!(fs.passthrough_cfg.as_ref().unwrap().fixed_owner, None);
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn changing_semantics_clears_the_fixed_owner() {
+        let mut fs = filesystem(Some("/".to_owned()));
+        assert!(fs.set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner));
+        assert!(fs.set_fixed_owner(1234, 5678));
+        assert!(fs.set_permission_semantics(PermissionSemantics::LinuxComplete));
+        assert!(fs.set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner));
+        assert!(fs.lacks_fixed_owner());
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn fixed_owner_semantics_are_rejected_off_macos_and_linux() {
+        let mut fs = filesystem(Some("/".to_owned()));
+        assert!(!fs.set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner));
+        assert!(!fs.set_fixed_owner(1234, 5678));
+        assert!(!fs.lacks_fixed_owner());
+    }
+
+    #[test]
+    fn null_filesystems_reject_permission_changes() {
+        let mut fs = filesystem(None);
+        assert!(!fs.set_permission_semantics(PermissionSemantics::LinuxSimplified));
+        assert!(fs.allow_idmap);
+        assert!(fs.passthrough_cfg.is_none());
+    }
+
+    #[test]
+    fn cache_policy_changes_preserve_permission_options() {
+        let mut fs = filesystem(Some("/".to_owned()));
+        assert_eq!(
+            fs.passthrough_cfg.as_ref().unwrap().cache_policy,
+            CachePolicy::Auto
+        );
+        let attr_timeout = Duration::from_millis(123);
+        fs.passthrough_cfg.as_mut().unwrap().attr_timeout = attr_timeout;
+
+        for policy in [CachePolicy::Never, CachePolicy::Always, CachePolicy::Auto] {
+            assert!(fs.set_cache_policy(policy));
+            let cfg = fs.passthrough_cfg.as_ref().unwrap();
+            assert_eq!(cfg.cache_policy, policy);
+            assert!(matches!(cfg.semantics, PermissionSemantics::LinuxComplete));
+            assert_eq!(cfg.attr_timeout, attr_timeout);
+            assert!(cfg.xattr);
+            assert!(fs.allow_idmap);
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn permission_changes_preserve_cache_policy() {
+        let mut fs = filesystem(Some("/".to_owned()));
+        assert!(fs.set_cache_policy(CachePolicy::Always));
+
+        for semantics in [
+            PermissionSemantics::LinuxSimplified,
+            PermissionSemantics::LinuxComplete,
+        ] {
+            assert!(fs.set_permission_semantics(semantics));
+            assert_eq!(
+                fs.passthrough_cfg.as_ref().unwrap().cache_policy,
+                CachePolicy::Always
+            );
+        }
+    }
+
+    #[test]
+    fn cache_timeouts_apply_and_survive_permission_changes() {
+        let mut fs = filesystem(Some("/".to_owned()));
+        let entry_timeout = Duration::from_millis(250);
+        let attr_timeout = Duration::ZERO;
+        assert!(fs.set_cache_timeouts(entry_timeout, attr_timeout));
+        let cfg = fs.passthrough_cfg.as_ref().unwrap();
+        assert_eq!(cfg.entry_timeout, entry_timeout);
+        assert_eq!(cfg.attr_timeout, attr_timeout);
+        assert_eq!(cfg.cache_policy, CachePolicy::Auto);
+
+        assert!(fs.set_cache_policy(CachePolicy::Never));
+        assert!(fs.set_permission_semantics(PermissionSemantics::LinuxComplete));
+        let cfg = fs.passthrough_cfg.as_ref().unwrap();
+        assert_eq!(cfg.entry_timeout, entry_timeout);
+        assert_eq!(cfg.attr_timeout, attr_timeout);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn simplified_semantics_keep_attributes_uncached() {
+        let mut fs = filesystem(Some("/".to_owned()));
+        assert!(fs.set_permission_semantics(PermissionSemantics::LinuxSimplified));
+        let attr_timeout = Duration::from_millis(123);
+        assert!(fs.set_cache_timeouts(Duration::from_secs(1), attr_timeout));
+        assert_eq!(
+            fs.passthrough_cfg.as_ref().unwrap().attr_timeout,
+            Duration::ZERO
+        );
+
+        assert!(fs.set_permission_semantics(PermissionSemantics::LinuxComplete));
+        assert_eq!(
+            fs.passthrough_cfg.as_ref().unwrap().attr_timeout,
+            attr_timeout
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn fixed_owner_semantics_use_the_cache_timeouts() {
+        let mut fs = filesystem(Some("/".to_owned()));
+        let attr_timeout = Duration::from_millis(123);
+        assert!(fs.set_cache_timeouts(Duration::from_secs(1), attr_timeout));
+        assert!(fs.set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner));
+        assert_eq!(
+            fs.passthrough_cfg.as_ref().unwrap().attr_timeout,
+            attr_timeout
+        );
+    }
+
+    #[test]
+    fn null_filesystems_reject_cache_timeouts() {
+        let mut fs = filesystem(None);
+        assert!(!fs.set_cache_timeouts(Duration::ZERO, Duration::ZERO));
+        assert!(fs.passthrough_cfg.is_none());
+    }
+
+    #[test]
+    fn null_filesystems_reject_cache_policy_changes() {
+        let mut fs = filesystem(None);
+        for policy in [CachePolicy::Never, CachePolicy::Auto, CachePolicy::Always] {
+            assert!(!fs.set_cache_policy(policy));
+        }
+        assert!(fs.allow_idmap);
+        assert!(fs.passthrough_cfg.is_none());
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn constructors_apply_the_selected_permission_semantics() {
+        let fs = Fs::new(
+            "shared".to_owned(),
+            PermissionSemantics::LinuxSimplified,
+            Some("/".to_owned()),
+            Arc::new(AtomicI32::new(0)),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        let cfg = fs.passthrough_cfg.as_ref().unwrap();
+        assert!(matches!(
+            cfg.semantics,
+            PermissionSemantics::LinuxSimplified
+        ));
+        assert_eq!(cfg.attr_timeout, Duration::ZERO);
+        assert!(!cfg.xattr);
+        assert!(!fs.allow_idmap);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn unsupported_permission_changes_preserve_configuration() {
+        let mut fs = filesystem(Some("/".to_owned()));
+        let attr_timeout = Duration::from_millis(123);
+        fs.passthrough_cfg.as_mut().unwrap().attr_timeout = attr_timeout;
+
+        assert!(!fs.set_permission_semantics(PermissionSemantics::LinuxSimplified));
+
+        let cfg = fs.passthrough_cfg.as_ref().unwrap();
+        assert!(matches!(cfg.semantics, PermissionSemantics::LinuxComplete));
+        assert_eq!(cfg.attr_timeout, attr_timeout);
+        assert!(cfg.xattr);
+        assert!(fs.allow_idmap);
+        assert!(fs.set_permission_semantics(PermissionSemantics::LinuxComplete));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn constructors_reject_unsupported_permission_semantics() {
+        let result = Fs::new(
+            "shared".to_owned(),
+            PermissionSemantics::LinuxSimplified,
+            Some("/".to_owned()),
+            Arc::new(AtomicI32::new(0)),
+            false,
+            Vec::new(),
+        );
+
+        assert!(matches!(
+            result,
+            Err(FsError::UnsupportedPermissionSemantics)
+        ));
     }
 }

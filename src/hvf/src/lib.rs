@@ -94,7 +94,8 @@ const CNTHCTL_EL2_BITS: u64 = CNTHCTL_EL0VCTEN | CNTHCTL_EL0PCTEN;
 
 const AA64PFR0_EL1_EL2EN: u64 = 1 << 8;
 const AA64PFR0_EL1_GIC3EN: u64 = 1 << 24;
-const AA64PFR1_EL1_SMEMASK: u64 = 3 << 24;
+// ID_AA64PFR1_EL1.SME is the 4-bit field [27:24].
+const AA64PFR1_EL1_SMEMASK: u64 = 0xf << 24;
 
 const EC_WFX_TRAP: u64 = 0x1;
 const EC_AA64_HVC: u64 = 0x16;
@@ -309,18 +310,24 @@ impl HvfVm {
         }
     }
 
+    /// Maps host memory into the guest, with write access if `writable` is set.
     pub fn map_memory(
         &self,
         host_start_addr: u64,
         guest_start_addr: u64,
         size: u64,
+        writable: bool,
     ) -> Result<(), Error> {
+        let mut flags = HV_MEMORY_READ | HV_MEMORY_EXEC;
+        if writable {
+            flags |= HV_MEMORY_WRITE;
+        }
         let ret = unsafe {
             hv_vm_map(
                 host_start_addr as *mut core::ffi::c_void,
                 guest_start_addr,
                 size.try_into().unwrap(),
-                (HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC).into(),
+                flags.into(),
             )
         };
         if ret != HV_SUCCESS {
@@ -349,6 +356,7 @@ pub enum VcpuExit<'a> {
     MmioRead(u64, &'a mut [u8]),
     MmioWrite(u64, &'a [u8]),
     PsciHandled,
+    Reset,
     SecureMonitorCall,
     Shutdown,
     SystemRegister,
@@ -514,30 +522,6 @@ impl HvfVcpu<'_> {
             if ret != HV_SUCCESS {
                 return Err(Error::VcpuInitialRegisters);
             }
-
-            // If SME is enabled in ID_AA64PFR1_EL1 in the VM, the guest will
-            // break after enabling the MMU. Mask it out.
-            let mut val: u64 = 0;
-            let ret = unsafe {
-                hv_vcpu_get_sys_reg(
-                    self.vcpuid,
-                    hv_sys_reg_t_HV_SYS_REG_ID_AA64PFR1_EL1,
-                    &mut val as *mut _,
-                )
-            };
-            if ret != HV_SUCCESS {
-                return Err(Error::VcpuInitialRegisters);
-            }
-            let ret = unsafe {
-                hv_vcpu_set_sys_reg(
-                    self.vcpuid,
-                    hv_sys_reg_t_HV_SYS_REG_ID_AA64PFR1_EL1,
-                    val & !AA64PFR1_EL1_SMEMASK,
-                )
-            };
-            if ret != HV_SUCCESS {
-                return Err(Error::VcpuInitialRegisters);
-            }
         } else {
             let ret = unsafe {
                 hv_vcpu_set_reg(self.vcpuid, hv_reg_t_HV_REG_CPSR, PSTATE_EL1_FAULT_BITS_64)
@@ -545,6 +529,33 @@ impl HvfVcpu<'_> {
             if ret != HV_SUCCESS {
                 return Err(Error::VcpuInitialRegisters);
             }
+        }
+
+        // Apple silicon from M4 on implements SME without SVE. A guest that sees
+        // SME in ID_AA64PFR1_EL1 uses it, and guest userspace assumes SVE comes
+        // with it: Chromium's SME path issues a non-streaming SVE instruction and
+        // takes a SIGILL. Under nested virtualization the same advertisement
+        // breaks the guest once it enables the MMU.
+        let mut val: u64 = 0;
+        let ret = unsafe {
+            hv_vcpu_get_sys_reg(
+                self.vcpuid,
+                hv_sys_reg_t_HV_SYS_REG_ID_AA64PFR1_EL1,
+                &mut val as *mut _,
+            )
+        };
+        if ret != HV_SUCCESS {
+            return Err(Error::VcpuInitialRegisters);
+        }
+        let ret = unsafe {
+            hv_vcpu_set_sys_reg(
+                self.vcpuid,
+                hv_sys_reg_t_HV_SYS_REG_ID_AA64PFR1_EL1,
+                val & !AA64PFR1_EL1_SMEMASK,
+            )
+        };
+        if ret != HV_SUCCESS {
+            return Err(Error::VcpuInitialRegisters);
         }
 
         let ret = unsafe { hv_vcpu_set_reg(self.vcpuid, hv_reg_t_HV_REG_PC, entry_addr) };
@@ -640,7 +651,7 @@ impl HvfVcpu<'_> {
                 Ok(VcpuExit::Shutdown)
             },
             0x8400_0009 /* QEMU_PSCI_0_2_FN_SYSTEM_RESET */ => {
-                Ok(VcpuExit::Shutdown)
+                Ok(VcpuExit::Reset)
             },
             0xc400_0003 /* QEMU_PSCI_0_2_FN64_CPU_ON */ => {
                 let mpidr = self.read_reg(hv_reg_t_HV_REG_X1)?;
@@ -741,6 +752,7 @@ impl HvfVcpu<'_> {
 
                     match len {
                         1 => self.mmio_buf[0..1].copy_from_slice(&(val as u8).to_le_bytes()),
+                        2 => self.mmio_buf[0..2].copy_from_slice(&(val as u16).to_le_bytes()),
                         4 => self.mmio_buf[0..4].copy_from_slice(&(val as u32).to_le_bytes()),
                         8 => self.mmio_buf[0..8].copy_from_slice(&val.to_le_bytes()),
                         _ => panic!("unsupported mmio len={len}"),

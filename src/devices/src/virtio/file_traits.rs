@@ -22,6 +22,8 @@ use super::block::device::DiskProperties;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
+use windows_sys::Win32::Foundation::ERROR_HANDLE_EOF;
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 #[cfg(windows)]
 use windows_sys::Win32::System::IO::OVERLAPPED;
@@ -514,7 +516,12 @@ macro_rules! volatile_impl {
                 if ret != 0 {
                     Ok(bytes_read as usize)
                 } else {
-                    Err(Error::last_os_error())
+                    let err = Error::last_os_error();
+                    if err.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+                        Ok(0)
+                    } else {
+                        Err(err)
+                    }
                 }
             }
             fn read_vectored_at_volatile(
@@ -594,7 +601,7 @@ impl FileReadWriteAtVolatile for DiskProperties {
             .len()
             .try_into()
             .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-        self.file.lock().unwrap().readv(iovec, offset)?;
+        self.file.read().unwrap().readv(iovec, offset)?;
         Ok(full_length)
     }
 
@@ -612,7 +619,7 @@ impl FileReadWriteAtVolatile for DiskProperties {
             .len()
             .try_into()
             .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-        self.file.lock().unwrap().writev(iovec, offset)?;
+        self.file.write().unwrap().writev(iovec, offset)?;
         Ok(full_length)
     }
 }

@@ -8,10 +8,12 @@ use super::defs;
 use super::defs::uapi;
 use super::muxer::{MuxerRx, push_packet};
 use super::muxer_rxq::MuxerRxQ;
-use super::packet::{TsiAcceptReq, TsiConnectReq, TsiListenReq, TsiSendtoAddr, VsockPacket};
+use super::packet::{TsiAcceptReq, TsiConnectReq, TsiListenReq, VsockPacket};
 
 use super::proxy::{AsRawFd, OwnedFd, Proxy, ProxyError, ProxyStatus, ProxyUpdate, RawFd, RecvPkt};
 
+#[cfg(windows)]
+use utils::epoll::Epoll;
 use utils::epoll::EventSet;
 use vm_memory::GuestMemoryMmap;
 
@@ -25,6 +27,11 @@ mod windows;
 #[cfg(windows)]
 use windows as sys;
 
+#[cfg(unix)]
+const READ_EVENTS: EventSet = EventSet::IN;
+#[cfg(windows)]
+use windows::READ_EVENTS;
+
 // Fields are marked pub(crate) so the OS submodules can access them
 pub struct UnixProxy {
     pub(crate) id: u64,
@@ -37,14 +44,15 @@ pub struct UnixProxy {
     pub(crate) path: PathBuf,
     pub(crate) peer_port: u32,
     pub(crate) local_port: u32,
-    pub(crate) control_port: u32,
     pub(crate) peer_shutdown: u32,
+    pub(crate) host_read_closed: bool,
     pub(crate) peer_fwd_cnt: Wrapping<u32>,
     pub(crate) peer_buf_alloc: u32,
     pub(crate) tx_cnt: Wrapping<u32>,
     pub(crate) last_tx_cnt_sent: Wrapping<u32>,
     pub(crate) push_cnt: Wrapping<u32>,
     pub(crate) rx_cnt: Wrapping<u32>,
+    rx_starved: bool,
 }
 
 impl UnixProxy {
@@ -53,7 +61,6 @@ impl UnixProxy {
         id: u64,
         cid: u64,
         local_port: u32,
-        control_port: u32,
         mem: GuestMemoryMmap,
         queue: Arc<Mutex<VirtQueue>>,
         rxq: Arc<Mutex<MuxerRxQ>>,
@@ -71,14 +78,15 @@ impl UnixProxy {
             path,
             peer_port: 0,
             local_port,
-            control_port,
             peer_shutdown: 0,
+            host_read_closed: false,
             peer_fwd_cnt: Wrapping(0),
             peer_buf_alloc: 0,
             tx_cnt: Wrapping(0),
             last_tx_cnt_sent: Wrapping(0),
             push_cnt: Wrapping(0),
             rx_cnt: Wrapping(0),
+            rx_starved: false,
         })
     }
 
@@ -99,14 +107,15 @@ impl UnixProxy {
             cid,
             local_port,
             peer_port,
-            control_port: 0,
             peer_shutdown: 0,
+            host_read_closed: false,
             fd,
             status: ProxyStatus::ReverseInit,
             mem,
             queue,
             rxq,
             rx_cnt: Wrapping(0),
+            rx_starved: false,
             tx_cnt: Wrapping(0),
             last_tx_cnt_sent: Wrapping(0),
             peer_buf_alloc: 0,
@@ -130,6 +139,22 @@ impl UnixProxy {
         push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
     }
 
+    pub(crate) fn push_op_response(&self) {
+        let rx = MuxerRx::OpResponse {
+            local_port: self.local_port,
+            peer_port: self.peer_port,
+        };
+        push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
+    }
+
+    pub(crate) fn connect_mapped(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
+        self.peer_buf_alloc = pkt.buf_alloc();
+        self.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
+        self.local_port = pkt.dst_port();
+        self.peer_port = pkt.src_port();
+        sys::do_connect(self)
+    }
+
     pub(crate) fn peer_avail_credit(&self) -> usize {
         (Wrapping(self.peer_buf_alloc) - (self.rx_cnt - self.peer_fwd_cnt)).0 as usize
     }
@@ -139,30 +164,64 @@ impl UnixProxy {
         let mut wait_credit = false;
         let mut queue = self.queue.lock().unwrap();
 
-        while let Some(head) = queue.pop(&self.mem) {
+        while !self.host_read_closed {
+            let Some(head) = queue.pop(&self.mem) else {
+                self.rx_starved = true;
+                break;
+            };
+            // A head that cannot hold a packet is returned to the guest empty
+            // instead of being parked at the queue head, where a readable host
+            // socket would trip the event loop forever.
+            let mut bad_buffer = false;
             let len = match VsockPacket::from_rx_virtq_head(&head) {
                 Ok(mut pkt) => match sys::recv_to_pkt(self, &mut pkt) {
-                    RecvPkt::WaitForCredit => {
+                    Ok(RecvPkt::WaitForCredit) => {
                         wait_credit = true;
                         0
                     }
-                    RecvPkt::Read(cnt) => {
+                    Ok(RecvPkt::Read(cnt)) => {
                         self.rx_cnt += Wrapping(cnt as u32);
                         self.init_data_pkt(&mut pkt);
                         pkt.set_len(cnt as u32);
-                        pkt.hdr().len() + cnt
+                        pkt.finish_rx().unwrap_or(0) as usize
                     }
-                    RecvPkt::Close => {
+                    // The host side stopped writing, but it may still read the
+                    // guest's reply: send a send-only shutdown, ordered after
+                    // the data already pushed, instead of a reset.
+                    Ok(RecvPkt::Close) => {
+                        self.host_read_closed = true;
+                        self.init_data_pkt(&mut pkt);
+                        pkt.set_op(uapi::VSOCK_OP_SHUTDOWN)
+                            .set_flags(uapi::VSOCK_FLAGS_SHUTDOWN_SEND)
+                            .set_len(0);
+                        pkt.finish_rx().unwrap_or(0) as usize
+                    }
+                    Ok(RecvPkt::Error) => 0,
+                    Err(e) => {
+                        debug!("recv_pkt: socket error: {e}");
                         self.status = ProxyStatus::Closed;
                         0
                     }
-                    RecvPkt::Error => 0,
+                    Ok(RecvPkt::BadBuffer) => {
+                        bad_buffer = true;
+                        0
+                    }
                 },
                 Err(e) => {
                     debug!("recv_pkt: RX queue error: {e:?}");
+                    bad_buffer = true;
                     0
                 }
             };
+
+            if bad_buffer {
+                wait_credit = true;
+                have_used = true;
+                if let Err(e) = queue.add_used(&self.mem, head.index, 0) {
+                    error!("failed to add used elements to the queue: {e:?}");
+                }
+                continue;
+            }
 
             if len == 0 {
                 queue.undo_pop();
@@ -210,24 +269,29 @@ impl Proxy for UnixProxy {
         self.status
     }
 
-    fn connect(&mut self, pkt: &VsockPacket, req: TsiConnectReq) -> ProxyUpdate {
-        sys::do_connect(self, pkt, req)
+    fn connect(
+        &mut self,
+        pkt: &VsockPacket,
+        _req: TsiConnectReq,
+        #[cfg(windows)] _epoll: &Epoll,
+        #[cfg(windows)] _poll_token: u64,
+    ) -> ProxyUpdate {
+        self.connect_mapped(pkt)
     }
 
     fn confirm_connect(&mut self, pkt: &VsockPacket) -> Option<ProxyUpdate> {
         sys::confirm_connect(self, pkt)
     }
 
-    fn getpeername(&mut self, _pkt: &VsockPacket) {
+    fn getname(&mut self, _pkt: &VsockPacket, _peer: bool) {
         todo!();
     }
 
     fn sendmsg(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
+        if self.status == ProxyStatus::Closed {
+            return ProxyUpdate::default();
+        }
         sys::sendmsg(self, pkt)
-    }
-
-    fn sendto_addr(&mut self, _req: TsiSendtoAddr) -> ProxyUpdate {
-        todo!();
     }
 
     fn listen(
@@ -244,14 +308,31 @@ impl Proxy for UnixProxy {
     }
 
     fn update_peer_credit(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
-        sys::update_peer_credit(self, pkt)
+        self.peer_buf_alloc = pkt.buf_alloc();
+        self.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
+
+        if self.host_read_closed
+            || self.status != ProxyStatus::WaitingCreditUpdate
+            || self.peer_avail_credit() == 0
+        {
+            return ProxyUpdate::default();
+        }
+
+        self.status = ProxyStatus::Connected;
+        ProxyUpdate {
+            polling: (!self.rx_starved).then(|| (self.id, self.as_raw_fd(), READ_EVENTS)),
+            ..Default::default()
+        }
     }
 
-    fn push_op_request(&self) {
+    fn push_op_request(&self) -> bool {
         sys::push_op_request(self)
     }
 
     fn process_op_response(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
+        if self.status == ProxyStatus::Closed {
+            return ProxyUpdate::default();
+        }
         sys::process_op_response(self, pkt)
     }
 
@@ -277,6 +358,7 @@ impl Proxy for UnixProxy {
         self.push_reset();
         let mut update = self.release();
         self.status = ProxyStatus::Closed;
+        update.polling = Some((self.id, self.as_raw_fd(), EventSet::empty()));
         update.signal_queue = true;
         update
     }
@@ -285,8 +367,27 @@ impl Proxy for UnixProxy {
         sys::release(self)
     }
 
+    fn reset(&mut self) -> ProxyUpdate {
+        let update = self.release();
+        self.status = ProxyStatus::Closed;
+        ProxyUpdate {
+            polling: Some((self.id, self.as_raw_fd(), EventSet::empty())),
+            ..update
+        }
+    }
+
     fn process_event(&mut self, evset: EventSet) -> ProxyUpdate {
+        if self.status == ProxyStatus::Closed {
+            return ProxyUpdate::default();
+        }
         sys::process_event(self, evset)
+    }
+
+    fn resume_rx(&mut self) -> Option<(u64, RawFd, EventSet)> {
+        let was_starved = self.rx_starved;
+        self.rx_starved = false;
+        (was_starved && self.status == ProxyStatus::Connected)
+            .then(|| (self.id, self.as_raw_fd(), READ_EVENTS))
     }
 }
 
@@ -300,6 +401,10 @@ pub struct UnixAcceptorProxy {
     id: u64,
     fd: OwnedFd,
     peer_port: u32,
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64),
 }
 
 impl UnixAcceptorProxy {
@@ -315,16 +420,19 @@ impl Proxy for UnixAcceptorProxy {
     fn status(&self) -> ProxyStatus {
         ProxyStatus::WaitingOnAccept
     }
-    fn connect(&mut self, _: &VsockPacket, _: TsiConnectReq) -> ProxyUpdate {
+    fn connect(
+        &mut self,
+        _: &VsockPacket,
+        _: TsiConnectReq,
+        #[cfg(windows)] _: &Epoll,
+        #[cfg(windows)] _: u64,
+    ) -> ProxyUpdate {
         unreachable!()
     }
-    fn getpeername(&mut self, _: &VsockPacket) {
+    fn getname(&mut self, _: &VsockPacket, _: bool) {
         unreachable!()
     }
     fn sendmsg(&mut self, _: &VsockPacket) -> ProxyUpdate {
-        unreachable!()
-    }
-    fn sendto_addr(&mut self, _: TsiSendtoAddr) -> ProxyUpdate {
         unreachable!()
     }
     fn listen(

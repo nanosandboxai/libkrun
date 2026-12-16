@@ -11,27 +11,16 @@ const READY_PORT: u32 = 1234;
 #[host]
 mod host {
     use super::*;
+    use crate::unix_net::{UnixListener, UnixStream};
+    #[cfg(feature = "dynamic-linking")]
+    use krun::DeviceManager;
     use std::io::{Read, Write};
-    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use std::{mem, thread};
 
-    use crate::common::{build_init_config, init_krun, setup_standard_devices};
-    use crate::{ShouldRun, Test, TestOutcome, TestSetup};
-
-    #[cfg(feature = "dynamic-linking")]
-    fn require_symbols() -> Result<(), libloading::Error> {
-        crate::common::require_vm_symbols()?;
-        krun::require(
-            None,
-            &[
-                krun::Symbol::KrunVsockDeviceNew,
-                krun::Symbol::KrunVsockDeviceDestroy,
-                krun::Symbol::KrunVsockDeviceAddUnixPort,
-            ],
-        )
-    }
+    use crate::common::{build_init_config, setup_standard_devices};
+    use crate::{Test, TestOutcome, TestSetup};
 
     /// Registered with `listen=true`, but nothing in the guest ever binds it, so
     /// the guest replies OP_RST to libkrun's OP_REQUEST.
@@ -92,19 +81,7 @@ mod host {
     }
 
     impl Test for TestVsockHostConnectRefused {
-        fn should_run(&self) -> ShouldRun {
-            #[cfg(feature = "dynamic-linking")]
-            if require_symbols().is_err() {
-                return ShouldRun::No("feature not enabled in this libkrun build");
-            }
-            ShouldRun::Yes
-        }
-
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
-            init_krun()?;
-            #[cfg(feature = "dynamic-linking")]
-            require_symbols().unwrap();
-
             let ready_sock = test_setup.tmp_dir.join("ready.sock");
             let refused_sock = test_setup.tmp_dir.join("refused.sock");
 
@@ -184,11 +161,11 @@ mod host {
 mod guest {
     use super::*;
     use crate::Test;
+    use crate::unix_net::UnixStream;
     use nix::libc::VMADDR_CID_HOST;
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, VsockAddr, connect, socket};
     use std::io::Read;
     use std::os::fd::AsRawFd;
-    use std::os::unix::net::UnixStream;
 
     impl Test for TestVsockHostConnectRefused {
         fn in_guest(self: Box<Self>) {

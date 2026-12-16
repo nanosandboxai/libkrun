@@ -1,5 +1,6 @@
 use anyhow::Context;
 use clap::Parser;
+#[cfg(unix)]
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use std::env;
 use std::fs::{self, File};
@@ -8,7 +9,9 @@ use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
-use test_cases::{Report, ShouldRun, Test, TestCase, TestOutcome, TestSetup, test_cases};
+use test_cases::{
+    Report, ShouldRun, Test, TestCase, TestOutcome, TestSetup, init_krun, test_cases,
+};
 
 struct TestResult {
     name: String,
@@ -26,13 +29,17 @@ fn get_test(name: &str) -> anyhow::Result<Box<dyn Test>> {
 }
 
 fn start_vm(test_setup: TestSetup) -> anyhow::Result<()> {
-    // Raise soft fd limit up to the hard limit
-    let (_soft_limit, hard_limit) =
-        getrlimit(Resource::RLIMIT_NOFILE).context("getrlimit RLIMIT_NOFILE")?;
-    setrlimit(Resource::RLIMIT_NOFILE, hard_limit, hard_limit)
-        .context("setrlimit RLIMIT_NOFILE")?;
+    #[cfg(unix)]
+    {
+        // Raise soft fd limit up to the hard limit
+        let (_soft_limit, hard_limit) =
+            getrlimit(Resource::RLIMIT_NOFILE).context("getrlimit RLIMIT_NOFILE")?;
+        setrlimit(Resource::RLIMIT_NOFILE, hard_limit, hard_limit)
+            .context("setrlimit RLIMIT_NOFILE")?;
+    }
 
     let test = get_test(&test_setup.test_case)?;
+    init_krun()?;
     test.start_vm(test_setup.clone())
         .with_context(|| format!("testcase: {test_setup:?}"))?;
     Ok(())
@@ -41,6 +48,7 @@ fn start_vm(test_setup: TestSetup) -> anyhow::Result<()> {
 /// Kill background processes registered for cleanup via
 /// [`TestSetup::register_cleanup_pid`]. Sends SIGTERM first, waits up to 5s
 /// for graceful exit, then SIGKILL any survivors.
+#[cfg(unix)]
 fn kill_cleanup_pids(test_dir: &Path) {
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
@@ -150,6 +158,7 @@ fn run_single_test(
         let name = test_case.name;
         let dir = test_dir.display();
         Command::new("buildah")
+            .env("KRUN_TEST_PRIVATE_NETNS", "1")
             .args(["unshare", "--", "unshare", "--net", "--", "sh", "-c"])
             .arg(format!(
                 "echo '=== namespace debug ===' >&2; id >&2; cat /proc/self/uid_map >&2; cat /proc/self/gid_map >&2; ip link >&2; ip addr add 127.0.0.1/8 dev lo && ip link set lo up; echo '=== lo setup exit: '$?' ===' >&2; ip addr >&2; echo '=== end debug ===' >&2; exec {exe} start-vm --test-case {name} --tmp-dir {dir}"
@@ -184,14 +193,15 @@ fn run_single_test(
     let timeout = std::time::Duration::from_secs(test_case.timeout_secs());
     let mut child = child;
     let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if child.try_wait().unwrap_or(None).is_some() {
-            break;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap_or(None) {
+            break status;
         }
         if std::time::Instant::now() >= deadline {
             eprintln!("TIMEOUT ({}s)", timeout.as_secs());
             let _ = child.kill();
             let _ = child.wait();
+            #[cfg(unix)]
             kill_cleanup_pids(&test_dir);
             return Ok(TestResult {
                 name: test_case.name.to_string(),
@@ -200,7 +210,7 @@ fn run_single_test(
             });
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    };
 
     let stdout = fs::read(&stdout_path).unwrap_or_default();
 
@@ -214,6 +224,9 @@ fn run_single_test(
         };
         test.check(stdout, test_setup)
     }) {
+        Ok(TestOutcome::Pass | TestOutcome::Report(_)) if !status.success() => {
+            TestOutcome::Fail("output matched, but the test subprocess failed".to_string())
+        }
         Ok(outcome) => outcome,
         Err(_) => TestOutcome::Fail("test.check() panicked".to_string()),
     };
@@ -221,6 +234,7 @@ fn run_single_test(
     // Kill any background processes registered for cleanup (e.g. gvproxy).
     // Runs after check() regardless of outcome, so leaked processes are
     // cleaned up even if the test crashed.
+    #[cfg(unix)]
     kill_cleanup_pids(&test_dir);
 
     match &outcome {
@@ -233,6 +247,16 @@ fn run_single_test(
         TestOutcome::Fail(reason) => {
             eprintln!("FAIL:");
             eprintln!("{reason}");
+            if !status.success() {
+                eprintln!("Test subprocess exited with {status}");
+                if let Ok(log) = fs::read(&log_path) {
+                    let log = String::from_utf8_lossy(&log);
+                    let tail: Vec<_> = log.lines().rev().take(12).collect();
+                    for line in tail.into_iter().rev() {
+                        eprintln!("{line}");
+                    }
+                }
+            }
         }
         TestOutcome::Skip(reason) => {
             eprintln!("SKIP ({})", reason);
@@ -349,9 +373,15 @@ fn run_tests(
             fs::create_dir_all(&path).context("Failed to create base directory")?;
             path
         }
-        None => TempDir::with_prefix_in("libkrun-tests", "/tmp")
-            .context("Failed to create temp base directory")?
-            .keep(),
+        None => {
+            #[cfg(unix)]
+            let parent = "/tmp";
+            #[cfg(windows)]
+            let parent = env::temp_dir();
+            TempDir::with_prefix_in("libkrun-tests", parent)
+                .context("Failed to create temp base directory")?
+                .keep()
+        }
     };
 
     let mut results: Vec<TestResult> = Vec::new();
@@ -386,6 +416,21 @@ fn run_tests(
         anyhow::bail!("No tests matched: {test_case}");
     }
 
+    // Any exit status means the binary ran; only a spawn error means it is
+    // missing. mke2fs builds exist that reject --version, so its exit code
+    // cannot be used as the probe.
+    if Command::new("mke2fs")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        eprintln!(
+            "WARNING: mke2fs not found in PATH; the root-disk-remount test will fail \
+             (install e2fsprogs, e.g. brew install e2fsprogs)."
+        );
+    }
+
     let max_name_len = tests_to_run.iter().map(|t| t.name.len()).max().unwrap_or(0);
 
     for tc in &tests_to_run {
@@ -398,7 +443,7 @@ fn run_tests(
         .count();
     let num_fail = results
         .iter()
-        .filter(|r| matches!(r.outcome, TestOutcome::Fail(_)))
+        .filter(|r| matches!(r.outcome, TestOutcome::Fail(_) | TestOutcome::Timeout))
         .count();
     let num_skip = results
         .iter()

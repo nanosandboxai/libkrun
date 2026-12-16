@@ -5,62 +5,19 @@ pub struct TestMultiportConsole;
 #[host]
 mod host {
     use super::*;
-
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::fd::AsFd;
-    use std::os::unix::net::UnixStream;
-    use std::thread;
-
-    use crate::common::{build_init_config, init_krun, setup_rootfs};
-    use crate::{ShouldRun, Test, TestSetup};
-
     #[cfg(feature = "dynamic-linking")]
-    fn require_symbols() -> Result<(), libloading::Error> {
-        crate::common::require_vm_symbols()?;
-        krun::require(None, &[krun::Symbol::KrunConsoleBuilderAddInoutPort])
-    }
+    use krun::DeviceManager;
 
-    fn spawn_ping_pong_responder(stream: UnixStream) {
-        thread::spawn(move || {
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut writer = stream;
-            let mut line = String::new();
-            while reader.read_line(&mut line).is_ok() && !line.is_empty() {
-                let response = line.replace("PING", "PONG");
-                writer.write_all(response.as_bytes()).unwrap();
-                writer.flush().unwrap();
-                line.clear();
-            }
-        });
-    }
+    #[cfg(unix)]
+    use std::os::fd::AsFd as _;
+    #[cfg(windows)]
+    use std::os::windows::io::AsHandle as _;
 
-    fn add_ping_pong_port<'a>(
-        builder: &mut krun::ConsoleBuilder<'a>,
-        guest: &'a UnixStream,
-        host: UnixStream,
-        name: &str,
-    ) -> anyhow::Result<()> {
-        builder
-            .add_inout_port(name, Some(guest.as_fd()), Some(guest.as_fd()))
-            .map_err(|e| anyhow::anyhow!("add_inout_port: {e:?}"))?;
-        spawn_ping_pong_responder(host);
-        Ok(())
-    }
+    use crate::common::{ConsoleTestPort, build_init_config, setup_rootfs};
+    use crate::{Test, TestSetup};
 
     impl Test for TestMultiportConsole {
-        fn should_run(&self) -> ShouldRun {
-            #[cfg(feature = "dynamic-linking")]
-            if require_symbols().is_err() {
-                return ShouldRun::No("feature not enabled in this libkrun build");
-            }
-            ShouldRun::Yes
-        }
-
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
-            init_krun()?;
-            #[cfg(feature = "dynamic-linking")]
-            require_symbols().unwrap();
-
             let root_dir = setup_rootfs(&test_setup)?;
             let init_config = build_init_config(&test_setup.test_case, &[]);
 
@@ -77,31 +34,25 @@ mod host {
             // Default console with stdout only (for "OK" output)
             let stdout = std::io::stdout();
             let mut default_console = krun::ConsoleDevice::builder();
+            #[cfg(unix)]
+            let output = stdout.as_fd();
+            #[cfg(windows)]
+            let output = stdout.as_handle();
             default_console
-                .add_default_console(None, Some(stdout.as_fd()), None)
+                .add_default_console(None, Some(output), None)
                 .map_err(|e| anyhow::anyhow!("add_default_console: {e:?}"))?;
             let default_console = default_console
                 .build()
                 .map_err(|e| anyhow::anyhow!("build default console: {e:?}"))?;
 
             // Second console with test ports
-            let (guest_alpha, host_alpha) = UnixStream::pair()?;
-            let (guest_beta, host_beta) = UnixStream::pair()?;
-            let (guest_gamma, host_gamma) = UnixStream::pair()?;
+            let port_alpha = ConsoleTestPort::new()?;
+            let port_beta = ConsoleTestPort::new()?;
+            let port_gamma = ConsoleTestPort::new()?;
             let mut test_console = krun::ConsoleDevice::builder();
-            add_ping_pong_port(
-                &mut test_console,
-                &guest_alpha,
-                host_alpha,
-                "test-port-alpha",
-            )?;
-            add_ping_pong_port(&mut test_console, &guest_beta, host_beta, "test-port-beta")?;
-            add_ping_pong_port(
-                &mut test_console,
-                &guest_gamma,
-                host_gamma,
-                "test-port-gamma",
-            )?;
+            port_alpha.add_to(&mut test_console, "test-port-alpha", None)?;
+            port_beta.add_to(&mut test_console, "test-port-beta", None)?;
+            port_gamma.add_to(&mut test_console, "test-port-gamma", None)?;
             let test_console = test_console
                 .build()
                 .map_err(|e| anyhow::anyhow!("build test console: {e:?}"))?;

@@ -56,14 +56,15 @@ impl NetWorker {
             VirtioNetBackend::UnixstreamPath(path) => {
                 Box::new(Unixstream::open(path)?) as Box<dyn NetBackend + Send>
             }
-            VirtioNetBackend::UnixgramFd(fd) => {
+            VirtioNetBackend::UnixgramFd(fd, vnet_hdr) => {
                 // SAFETY: we need to trust that the library user has configured
                 // the backend with a healthy file descriptor.
                 let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
-                Box::new(Unixgram::new(owned_fd)) as Box<dyn NetBackend + Send>
+                Box::new(Unixgram::new(owned_fd).with_vnet_hdr(vnet_hdr))
+                    as Box<dyn NetBackend + Send>
             }
-            VirtioNetBackend::UnixgramPath(path, vfkit_magic) => {
-                Box::new(Unixgram::open(path, vfkit_magic)?) as Box<dyn NetBackend + Send>
+            VirtioNetBackend::UnixgramPath(path, vfkit_magic, vnet_hdr) => {
+                Box::new(Unixgram::open(path, vfkit_magic, vnet_hdr)?) as Box<dyn NetBackend + Send>
             }
             #[cfg(target_os = "linux")]
             VirtioNetBackend::Tap(tap_name) => {
@@ -285,17 +286,24 @@ impl NetWorker {
         loop {
             self.tx_q.queue.disable_notification(&self.mem).unwrap();
 
-            self.tx_has_deferred_frame = match self.process_tx() {
-                Err(TxError::Backend(WriteError::NothingWritten)) => true,
-                Err(e) => {
-                    log::error!("Failed to process tx: {e:?}");
-                    false
-                }
-                _ => false,
-            };
+            let result = self.process_tx();
+            self.tx_has_deferred_frame = matches!(
+                result,
+                Err(TxError::Backend(
+                    WriteError::NothingWritten | WriteError::PartialWrite
+                ))
+            );
+            if let Err(ref e) = result
+                && !self.tx_has_deferred_frame
+            {
+                log::error!("Failed to process tx: {e:?}");
+            }
 
             let has_new_entries = self.tx_q.queue.enable_notification(&self.mem).unwrap();
-            if self.tx_has_deferred_frame || !has_new_entries {
+            // A failed continuation cannot consume the next descriptor until
+            // the buffered frame is finished; retrying here would spin.
+            let continuation_failed = result.is_err() && self.backend.has_unfinished_write();
+            if self.tx_has_deferred_frame || continuation_failed || !has_new_entries {
                 break;
             }
         }
@@ -304,14 +312,10 @@ impl NetWorker {
     fn process_tx(&mut self) -> result::Result<(), TxError> {
         let tx_queue = &mut self.tx_q.queue;
 
-        if self.backend.has_unfinished_write()
-            && self
-                .backend
+        if self.backend.has_unfinished_write() {
+            self.backend
                 .try_finish_write(VNET_HDR_LEN, &self.tx_frame_buf[..self.tx_frame_len])
-                .is_err()
-        {
-            log::trace!("Cannot process tx because of unfinished partial write!");
-            return Ok(());
+                .map_err(TxError::Backend)?;
         }
 
         let mut raise_irq = false;
@@ -385,6 +389,7 @@ impl NetWorker {
                         .add_used(&self.mem, head_index, 0)
                         .map_err(TxError::QueueError)?;
                     raise_irq = true;
+                    result = Err(TxError::Backend(WriteError::PartialWrite));
                     break;
                 }
                 Err(e @ WriteError::Internal(_) | e @ WriteError::ProcessNotRunning) => {
@@ -478,3 +483,6 @@ impl NetWorker {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -24,6 +24,9 @@ jobs:
       - name: Unit tests
         run: cargo test
 
+      - name: Guest init unit tests
+        run: cargo test --locked --manifest-path init/init-binary/Cargo.toml
+
   unit-tests-linux-aarch64:
     name: Unit tests (Linux aarch64)
     runs-on: self-hosted
@@ -39,3 +42,19 @@ jobs:
       - name: Unit tests
         run: cargo test
 
+      - name: Guest init unit tests
+        run: cargo test --locked --manifest-path init/init-binary/Cargo.toml
+
+  unit-tests-windows-x86_64:
+    name: Unit tests (Windows x86_64)
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add musl target for krun-init
+        run: rustup target add x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Unit tests
+        run: cargo test --locked
