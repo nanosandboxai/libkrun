@@ -63,15 +63,43 @@ pub fn setup_redirects() {
     }
 }
 
+/// Descriptor on the initial virtio-fs root, opened before a block root
+/// device is pivoted over it.
+#[cfg(target_os = "linux")]
+static EXIT_CODE_FD: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn open_virtiofs_root() -> Option<std::os::fd::OwnedFd> {
+    let fs = statfs::statfs(Path::new("/")).ok()?;
+    if fs.filesystem_type() != FsType(VIRTIOFS_MAGIC as _) {
+        return None;
+    }
+    fcntl::open(
+        Path::new("/"),
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()
+}
+
+/// Remember the current root, if it is virtio-fs, as the target of the exit
+/// code ioctl. Called before the block root device replaces "/": afterwards
+/// "/" is the block device's filesystem and the VMM would never learn the
+/// workload's exit code.
+#[cfg(target_os = "linux")]
+pub fn keep_exit_code_fd() {
+    if let Some(fd) = open_virtiofs_root() {
+        let _ = EXIT_CODE_FD.set(fd);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn set_exit_code(code: i32) {
-    let Ok(fs) = statfs::statfs(Path::new("/")) else {
-        return;
-    };
-    if fs.filesystem_type() != FsType(VIRTIOFS_MAGIC as _) {
+    if let Some(fd) = EXIT_CODE_FD.get() {
+        unsafe { libc::ioctl(fd.as_raw_fd(), KRUN_EXIT_CODE_IOCTL as _, code) };
         return;
     }
-    if let Ok(fd) = fcntl::open(Path::new("/"), OFlag::O_RDONLY, Mode::empty()) {
+    if let Some(fd) = open_virtiofs_root() {
         unsafe { libc::ioctl(fd.as_raw_fd(), KRUN_EXIT_CODE_IOCTL as _, code) };
     }
 }
