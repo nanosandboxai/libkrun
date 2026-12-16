@@ -21,6 +21,8 @@ use windows_sys::Win32::System::Hypervisor::{
     WHvCreateVirtualProcessor, WHvDeletePartition, WHvDeleteVirtualProcessor,
     WHvEmulatorCreateEmulator, WHvEmulatorDestroyEmulator, WHvEmulatorTryIoEmulation,
     WHvEmulatorTryMmioEmulation, WHvGetCapability, WHvGetVirtualProcessorRegisters, WHvMapGpaRange,
+    WHV_ADVISE_GPA_RANGE_POPULATE, WHV_ADVISE_GPA_RANGE_POPULATE_FLAGS, WHV_MEMORY_RANGE_ENTRY,
+    WHvAdviseGpaRange, WHvAdviseGpaRangeCodePopulate, WHvMemoryAccessWrite,
     WHvMapGpaRangeFlagExecute, WHvMapGpaRangeFlagRead, WHvMapGpaRangeFlagWrite,
     WHvPartitionPropertyCodeCpuidResultList, WHvPartitionPropertyCodeLocalApicEmulationMode,
     WHvPartitionPropertyCodeProcessorCount, WHvPartitionPropertyCodeProcessorFeaturesBanks,
@@ -570,7 +572,55 @@ impl WhpVm {
         if hr != S_OK {
             Err(Error::MapGpaRange(hr))
         } else {
+            self.populate_edges(guest_start_addr, size);
             Ok(())
+        }
+    }
+
+    /// Populates the guest-physical mappings at both ends of a RAM range
+    /// before the guest runs: the low end holds the kernel and its early
+    /// allocations, the high end the page structures (memblock allocates
+    /// top-down). Without this every page the booting kernel touches first
+    /// costs a hypervisor fault, which made boot grow by about 0.5 s per GiB
+    /// of guest RAM (much more under nested virtualization). Each end is
+    /// max(64 MiB, size / 32), enough for the `struct page` array of the
+    /// whole guest (1/64 of RAM). Best effort: a failure only costs speed.
+    /// `KRUN_WHP_POPULATE=0` turns it off.
+    fn populate_edges(&self, guest_start_addr: u64, size: u64) {
+        if std::env::var("KRUN_WHP_POPULATE").is_ok_and(|v| v == "0") {
+            return;
+        }
+        let n = (64u64 << 20).max(size / 32).min(size / 2) & !0xFFF;
+        if n == 0 {
+            return;
+        }
+        let ranges = [
+            WHV_MEMORY_RANGE_ENTRY {
+                GuestAddress: guest_start_addr,
+                SizeInBytes: n,
+            },
+            WHV_MEMORY_RANGE_ENTRY {
+                GuestAddress: guest_start_addr + size - n,
+                SizeInBytes: n,
+            },
+        ];
+        let advice = WHV_ADVISE_GPA_RANGE_POPULATE {
+            // Prefetch: bring the pages in now.
+            Flags: WHV_ADVISE_GPA_RANGE_POPULATE_FLAGS { AsUINT32: 1 },
+            AccessType: WHvMemoryAccessWrite,
+        };
+        let hr = unsafe {
+            WHvAdviseGpaRange(
+                self.handle,
+                ranges.as_ptr(),
+                ranges.len() as u32,
+                WHvAdviseGpaRangeCodePopulate,
+                &advice as *const _ as *const c_void,
+                mem::size_of::<WHV_ADVISE_GPA_RANGE_POPULATE>() as u32,
+            )
+        };
+        if hr != S_OK {
+            debug!("WHvAdviseGpaRange(populate) failed: HRESULT 0x{hr:08x}");
         }
     }
 
