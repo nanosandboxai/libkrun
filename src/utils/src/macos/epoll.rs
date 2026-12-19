@@ -327,8 +327,13 @@ impl Epoll {
     /// Register a one-shot timer that fires after `delay_us` microseconds.
     /// The resulting event will have `data` set to `udata`.
     pub fn add_oneshot_timer(&self, delay_us: u64, udata: u64) {
+        self.add_oneshot_timer_id(0, delay_us, udata);
+    }
+
+    /// Same, for a second timer that must not replace the first.
+    pub fn add_oneshot_timer_id(&self, id: usize, delay_us: u64, udata: u64) {
         let kev = libc::kevent {
-            ident: 0,
+            ident: id,
             filter: libc::EVFILT_TIMER,
             flags: libc::EV_ADD | libc::EV_ONESHOT,
             fflags: libc::NOTE_USECONDS,

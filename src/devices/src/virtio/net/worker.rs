@@ -6,6 +6,7 @@ use crate::virtio::net::unixstream::Unixstream;
 use crate::virtio::net::{MAX_BUFFER_SIZE, QUEUE_SIZE};
 use crate::virtio::{DeviceQueue, InterruptTransport};
 
+use super::audit::NetAudit;
 use super::backend::{NetBackend, ReadError, WriteError};
 use super::device::{FrontendError, RxError, TxError, VirtioNetBackend};
 use super::VNET_HDR_LEN;
@@ -34,6 +35,8 @@ pub struct NetWorker {
     tx_frame_buf: [u8; MAX_BUFFER_SIZE],
     tx_frame_len: usize,
     tx_has_deferred_frame: bool,
+
+    audit: Option<NetAudit>,
 }
 
 impl NetWorker {
@@ -86,6 +89,8 @@ impl NetWorker {
             tx_frame_len: 0,
             tx_iovec: Vec::with_capacity(QUEUE_SIZE as usize),
             tx_has_deferred_frame: false,
+
+            audit: NetAudit::take(),
         })
     }
 
@@ -99,6 +104,10 @@ impl NetWorker {
     fn work(mut self) {
         #[cfg(target_os = "macos")]
         const TX_TIMER_FD: RawFd = -2;
+        #[cfg(target_os = "macos")]
+        const AUDIT_TIMER_FD: RawFd = -3;
+        #[cfg(target_os = "macos")]
+        let mut audit_timer = false;
 
         let virtq_rx_ev_fd = self.rx_q.event.as_raw_fd();
         let virtq_tx_ev_fd = self.tx_q.event.as_raw_fd();
@@ -127,7 +136,12 @@ impl NetWorker {
 
         loop {
             let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
-            match epoll.wait(epoll_events.len(), -1, epoll_events.as_mut_slice()) {
+            // Linux honours the timeout; macOS uses the one-shot timer below.
+            let timeout = match &self.audit {
+                Some(a) if a.pending() => super::audit::FLUSH_AFTER.as_millis() as i32,
+                _ => -1,
+            };
+            match epoll.wait(epoll_events.len(), timeout, epoll_events.as_mut_slice()) {
                 Ok(ev_cnt) => {
                     for event in &epoll_events[0..ev_cnt] {
                         let source = event.fd();
@@ -159,11 +173,31 @@ impl NetWorker {
                             _ if event_set.is_empty() && source == TX_TIMER_FD => {
                                 self.process_tx_loop();
                             }
+                            #[cfg(target_os = "macos")]
+                            _ if event_set.is_empty() && source == AUDIT_TIMER_FD => {
+                                audit_timer = false;
+                                if let Some(a) = &mut self.audit {
+                                    a.flush();
+                                }
+                            }
                             _ => {
                                 log::warn!(
                                     "Received unknown event: {event_set:?} from fd: {source:?}"
                                 );
                             }
+                        }
+                    }
+
+                    if let Some(a) = &mut self.audit {
+                        a.flush_if_due();
+                        #[cfg(target_os = "macos")]
+                        if a.pending() && !audit_timer {
+                            audit_timer = true;
+                            epoll.add_oneshot_timer_id(
+                                1,
+                                super::audit::FLUSH_AFTER.as_micros() as u64,
+                                AUDIT_TIMER_FD as u64,
+                            );
                         }
                     }
 
@@ -352,6 +386,11 @@ impl NetWorker {
                 .write_frame(VNET_HDR_LEN, &mut self.tx_frame_buf[..read_count])
             {
                 Ok(()) => {
+                    if let Some(a) = &mut self.audit {
+                        if let Some(frame) = self.tx_frame_buf[..read_count].get(VNET_HDR_LEN..) {
+                            a.frame(false, frame);
+                        }
+                    }
                     self.tx_frame_len = 0;
                     tx_queue
                         .add_used(&self.mem, head_index, 0)
@@ -470,6 +509,11 @@ impl NetWorker {
     /// Fills self.rx_frame_buf with an ethernet frame from backend and prepends virtio_net_hdr to it
     fn read_into_rx_frame_buf_from_backend(&mut self) -> result::Result<(), ReadError> {
         self.rx_frame_buf_len = self.backend.read_frame(&mut self.rx_frame_buf)?;
+        if let Some(a) = &mut self.audit {
+            if let Some(frame) = self.rx_frame_buf[..self.rx_frame_buf_len].get(VNET_HDR_LEN..) {
+                a.frame(true, frame);
+            }
+        }
         Ok(())
     }
 }

@@ -1128,6 +1128,21 @@ pub unsafe extern "C" fn krun_add_net_unixgram(
     KRUN_SUCCESS
 }
 
+/// Copies network metadata (see `virtio::net::audit`) to the datagram socket `fd`.
+/// libkrun takes ownership. Applies to the first network device that starts.
+#[no_mangle]
+#[cfg(feature = "net")]
+pub extern "C" fn krun_set_net_audit_fd(ctx_id: u32, fd: c_int) -> i32 {
+    if fd < 0 {
+        return -libc::EINVAL;
+    }
+    if !CTX_MAP.lock().unwrap().contains_key(&ctx_id) {
+        return -libc::ENOENT;
+    }
+    devices::virtio::net::audit::set_fd(fd);
+    KRUN_SUCCESS
+}
+
 #[allow(clippy::missing_safety_doc)]
 #[no_mangle]
 #[cfg(all(target_os = "linux", feature = "net"))]
