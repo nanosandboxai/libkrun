@@ -1,5 +1,6 @@
 pub mod audit;
 mod augment_fs;
+mod budget;
 mod clock;
 mod device;
 #[allow(dead_code)]

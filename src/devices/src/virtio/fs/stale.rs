@@ -3,6 +3,7 @@ use std::ffi::{CStr, CString};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::budget::{self, Budget, Charge};
 use super::clock;
 
 /// How long after an ESTALE the guest's kernel can still come back with the retry. It does
@@ -153,6 +154,7 @@ struct Name {
     parent: u64,
     name: CString,
     at: Instant,
+    _room: Charge,
 }
 
 #[derive(Debug, Default)]
@@ -278,7 +280,7 @@ impl Told {
 
     /// The guest looked `name` up in `parent`, and it led here. Returns the names that are
     /// dropped for it.
-    fn found_by(&self, parent: u64, name: &CStr) -> Vec<(u64, CString)> {
+    fn found_by(&self, parent: u64, name: &CStr, room: Charge) -> Vec<(u64, CString)> {
         let mut state = self.0.lock().unwrap();
         // The others only while they matter to `names()`; one that is alone stays, so that
         // `Names` knows it for as long as the guest may have it.
@@ -299,6 +301,7 @@ impl Told {
             parent,
             name: name.to_owned(),
             at: clock::now(),
+            _room: room,
         });
         dropped
     }
@@ -374,14 +377,27 @@ impl State {
 }
 
 /// Where each name led the guest, for all inodes: the counterpart of the names in `Told`.
-#[derive(Debug, Default)]
-pub(super) struct Names(Mutex<HashMap<(u64, CString), u64>>);
+#[derive(Debug)]
+pub(super) struct Names {
+    all: Mutex<HashMap<(u64, CString), u64>>,
+    budget: &'static Budget,
+}
 
 impl Names {
+    pub(super) fn new(budget: &'static Budget) -> Self {
+        Names {
+            all: Mutex::default(),
+            budget,
+        }
+    }
+
     /// The guest looked `name` up in `parent`, and it led to `inode`.
     pub(super) fn found(&self, parent: u64, name: &CStr, inode: u64, told: &Told) {
-        let mut names = self.0.lock().unwrap();
-        for dropped in told.found_by(parent, name) {
+        // Here and in `Told`.
+        let len = name.to_bytes().len();
+        let room = self.budget.count(budget::NAME + 2 * len);
+        let mut names = self.all.lock().unwrap();
+        for dropped in told.found_by(parent, name, room) {
             remove_if(&mut names, dropped, inode);
         }
         names.insert((parent, name.to_owned()), inode);
@@ -389,20 +405,20 @@ impl Names {
 
     /// The name does not lead to `inode` any more, and the guest knows.
     pub(super) fn forget(&self, parent: u64, name: &CStr, inode: u64, told: &Told) {
-        let mut names = self.0.lock().unwrap();
+        let mut names = self.all.lock().unwrap();
         told.forget_name(parent, name);
         remove_if(&mut names, (parent, name.to_owned()), inode);
     }
 
     /// The inode that the name led to last, if the guest had it.
     pub(super) fn get(&self, parent: u64, name: &CStr) -> Option<u64> {
-        let names = self.0.lock().unwrap();
+        let names = self.all.lock().unwrap();
         names.get(&(parent, name.to_owned())).copied()
     }
 
     /// The guest has forgotten the whole inode.
     pub(super) fn forget_inode(&self, inode: u64, told: &Told) {
-        let mut names = self.0.lock().unwrap();
+        let mut names = self.all.lock().unwrap();
         for n in std::mem::take(&mut told.0.lock().unwrap().names) {
             remove_if(&mut names, (n.parent, n.name), inode);
         }
@@ -689,7 +705,7 @@ mod tests {
 
     #[test]
     fn names_are_kept_while_the_guest_may_use_them() {
-        let (all, s) = (Names::default(), Told::default());
+        let (all, s) = (Names::new(&budget::VM), Told::default());
         let (f, g) = (c"f", c"g");
         for (parent, name) in [(1, f), (1, g), (1, f), (2, f)] {
             all.found(parent, name, 9, &s);
@@ -709,13 +725,13 @@ mod tests {
             all.found(i, f, 9, &s);
         }
         assert_eq!(s.names(minute).len(), MAX_NAMES);
-        assert_eq!(all.0.lock().unwrap().len(), MAX_NAMES);
+        assert_eq!(all.all.lock().unwrap().len(), MAX_NAMES);
         assert_eq!((all.get(1, g), all.get(109, f)), (None, Some(9)));
         // A name that leads to another file now stays that one's.
         let other = Told::default();
         all.found(109, f, 10, &other);
         all.forget_inode(9, &s);
-        assert_eq!(all.0.lock().unwrap().len(), 1);
+        assert_eq!(all.all.lock().unwrap().len(), 1);
         assert_eq!(all.get(109, f), Some(10));
     }
 }

@@ -26,6 +26,7 @@ use crate::virtio::fs::filesystem::SecContext;
 
 use super::super::super::linux_errno::{linux_error, LINUX_ERANGE};
 use super::super::bindings;
+use super::super::budget::{self, Budget, Charge};
 use super::super::filesystem::{
     Context, DirEntry, Entry, ExportTable, Extensions, FileSystem, FsOptions, GetxattrReply,
     ListxattrReply, OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
@@ -65,6 +66,7 @@ struct InodeData {
     /// The handles the guest has open.
     open: Mutex<Vec<Weak<HandleData>>>,
     told: Told,
+    _room: Charge,
 }
 
 enum InodeHandle {
@@ -164,6 +166,7 @@ struct HandleData {
     inode: Inode,
     file: RwLock<File>,
     dirstream: Mutex<DirStream>,
+    _room: Charge,
 }
 
 fn ebadf() -> io::Error {
@@ -745,6 +748,7 @@ pub struct PassthroughFs {
     sent_back: SentBack,
     /// Where the names led that the guest looked up.
     names: Names,
+    budget: &'static Budget,
     /// Where the share is now.
     root: RwLock<Vec<u8>>,
     announce_submounts: AtomicBool,
@@ -780,7 +784,8 @@ impl PassthroughFs {
 
             writeback: AtomicBool::new(false),
             sent_back: SentBack::default(),
-            names: Names::default(),
+            names: Names::new(&budget::VM),
+            budget: &budget::VM,
             root: RwLock::default(),
             announce_submounts: AtomicBool::new(false),
             cfg,
@@ -1106,6 +1111,8 @@ impl PassthroughFs {
             // into the inode list.  However, since each of those will get a unique Inode
             // value and unique file descriptors this shouldn't be that much of a problem.
             let kind = lstat(&ctx, self.cfg.semantics, &c_path, true)?.st_mode & libc::S_IFMT;
+            let room = self.budget.take(size_of::<InodeData>() + budget::INODE);
+            let room = room.map_err(linux_error)?;
             let inode = self.inode_alloc.next();
             self.inodes.write().unwrap().insert(
                 inode,
@@ -1122,6 +1129,7 @@ impl PassthroughFs {
                     unlinked_fd: AtomicI64::new(-1),
                     open: Mutex::default(),
                     told: Told::default(),
+                    _room: room,
                 }),
             );
 
@@ -1330,6 +1338,11 @@ impl PassthroughFs {
         Ok((answer, size != Size::Known))
     }
 
+    fn handle_room(&self) -> io::Result<Charge> {
+        let room = self.budget.take(size_of::<HandleData>() + budget::HANDLE);
+        room.map_err(linux_error)
+    }
+
     fn do_open(
         &self,
         ctx: &Context,
@@ -1337,6 +1350,7 @@ impl PassthroughFs {
         kill_priv: bool,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
+        let room = self.handle_room()?;
         // `create` makes files, this does not.
         let flags = self.parse_open_flags(flags as i32) & !(libc::O_CREAT | libc::O_EXCL);
 
@@ -1398,6 +1412,7 @@ impl PassthroughFs {
             inode,
             file,
             dirstream: Mutex::new(DirStream::new()),
+            _room: room,
         };
 
         self.insert_handle(handle, data);
@@ -1892,6 +1907,7 @@ impl FileSystem for PassthroughFs {
         let mut inodes = self.inodes.write().unwrap();
 
         // Not sure why the root inode gets a refcount of 2 but that's what libfuse does.
+        let room = self.budget.count(size_of::<InodeData>() + budget::INODE);
         inodes.insert(
             fuse::ROOT_ID,
             InodeAltKey {
@@ -1907,6 +1923,7 @@ impl FileSystem for PassthroughFs {
                 unlinked_fd: AtomicI64::new(-1),
                 open: Mutex::default(),
                 told: Told::default(),
+                _room: room,
             }),
         );
 
@@ -2119,6 +2136,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
+        let room = self.handle_room()?;
         let c_path = self.name_to_path(parent, name)?;
 
         let flags = self.parse_open_flags(flags as i32);
@@ -2185,6 +2203,7 @@ impl FileSystem for PassthroughFs {
             inode: entry.inode,
             file,
             dirstream: Mutex::new(DirStream::new()),
+            _room: room,
         };
 
         self.insert_handle(handle, data);

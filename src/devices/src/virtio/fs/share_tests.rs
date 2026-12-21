@@ -279,6 +279,38 @@ fn a_new_file_is_not_an_old_inode() {
     }
 }
 
+/// When the room is used up, the guest gets an error for a file that is new to it, and all
+/// is well again once it forgets some.
+#[test]
+fn a_guest_that_forgets_nothing_runs_out_of_room() {
+    let mut s = Share::new("room");
+    for i in 0..60 {
+        std::fs::write(s.dir.join(format!("f{i}")), "text").unwrap();
+    }
+    let budget = Budget::with_limit(40 * 800);
+    s.fs.budget = budget;
+    s.fs.names = Names::new(budget);
+    let lookup = |i| {
+        let name = CString::new(format!("f{i}")).unwrap();
+        s.fs.lookup(ctx(), fuse::ROOT_ID, &name).map(|e| e.inode)
+    };
+    let known: Vec<_> = (0..60).map_while(|i| lookup(i).ok()).collect();
+    assert!((35..50).contains(&known.len()), "{}", known.len());
+    assert_eq!(lookup(59).unwrap_err().raw_os_error(), Some(12));
+    // What it knows goes on, but there is no room to open it.
+    assert!(lookup(0).is_ok() && s.fs.getattr(ctx(), known[1], None).is_ok());
+    s.fs.batch_forget(ctx(), known[10..].iter().map(|i| (*i, 1)).collect());
+    let (handle, _) = s.fs.open(ctx(), known[1], false, RDONLY).unwrap();
+    assert!(lookup(59).is_ok());
+    let handle = handle.unwrap();
+    s.fs.release(ctx(), known[1], 0, handle, false, false, None)
+        .unwrap();
+    let rest = [lookup(59).unwrap()];
+    let all = known[..10].iter().chain(&rest);
+    s.fs.batch_forget(ctx(), all.map(|i| (*i, 9)).collect());
+    assert_eq!(budget.used(), 0);
+}
+
 /// A handle is good for the inode it was opened on, as it was opened, until it is closed,
 /// and no number is used twice.
 #[test]

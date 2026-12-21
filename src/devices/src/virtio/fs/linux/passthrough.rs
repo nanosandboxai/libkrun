@@ -20,6 +20,7 @@ use nix::request_code_read;
 
 use vm_memory::ByteValued;
 
+use super::super::budget::{self, Budget, Charge};
 use super::super::filesystem::{
     Context, DirEntry, Entry, ExportTable, Extensions, FileSystem, FsOptions, GetxattrReply,
     ListxattrReply, OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
@@ -56,6 +57,7 @@ struct InodeData {
     mnt_id: u64,
     refcount: AtomicU64,
     told: Told,
+    _room: Charge,
 }
 
 struct HandleData {
@@ -63,6 +65,7 @@ struct HandleData {
     file: RwLock<File>,
     append_only: bool,
     exported: AtomicBool,
+    _room: Charge,
 }
 
 #[repr(C, packed)]
@@ -489,6 +492,7 @@ pub struct PassthroughFs {
     sent_back: SentBack,
     /// Where the names led that the guest looked up.
     names: Names,
+    budget: &'static Budget,
     /// Where the share is now.
     root: RwLock<Vec<u8>>,
     announce_submounts: AtomicBool,
@@ -562,7 +566,8 @@ impl PassthroughFs {
 
             writeback: AtomicBool::new(false),
             sent_back: SentBack::default(),
-            names: Names::default(),
+            names: Names::new(&budget::VM),
+            budget: &budget::VM,
             root: RwLock::default(),
             announce_submounts: AtomicBool::new(false),
             my_uid,
@@ -837,6 +842,7 @@ impl PassthroughFs {
             // There is a possible race here where 2 threads end up adding the same file
             // into the inode list.  However, since each of those will get a unique Inode
             // value and unique file descriptors this shouldn't be that much of a problem.
+            let room = self.budget.take(size_of::<InodeData>() + budget::INODE)?;
             let inode = self.inode_alloc.next();
             self.inodes.write().unwrap().insert(
                 inode,
@@ -853,6 +859,7 @@ impl PassthroughFs {
                     mnt_id,
                     refcount: AtomicU64::new(1),
                     told: Told::default(),
+                    _room: room,
                 }),
             );
 
@@ -1038,6 +1045,11 @@ impl PassthroughFs {
         Ok(size != Size::Known)
     }
 
+    fn handle_room(&self) -> io::Result<Charge> {
+        let room = self.budget.take(size_of::<HandleData>() + budget::HANDLE);
+        room
+    }
+
     fn do_open(
         &self,
         ctx: Context,
@@ -1045,6 +1057,7 @@ impl PassthroughFs {
         kill_priv: bool,
         mut flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
+        let room = self.handle_room()?;
         debug!("do_open: {inode:?}");
         // `create` makes files, this does not.
         flags &= !(libc::O_CREAT | libc::O_EXCL) as u32;
@@ -1079,6 +1092,7 @@ impl PassthroughFs {
             file: RwLock::new(file),
             append_only,
             exported: Default::default(),
+            _room: room,
         };
 
         self.handles.write().unwrap().insert(handle, Arc::new(data));
@@ -1265,6 +1279,7 @@ impl FileSystem for PassthroughFs {
         let mut inodes = self.inodes.write().unwrap();
 
         // Not sure why the root inode gets a refcount of 2 but that's what libfuse does.
+        let room = self.budget.count(size_of::<InodeData>() + budget::INODE);
         inodes.insert(
             fuse::ROOT_ID,
             InodeAltKey {
@@ -1280,6 +1295,7 @@ impl FileSystem for PassthroughFs {
                 mnt_id,
                 refcount: AtomicU64::new(2),
                 told: Told::default(),
+                _room: room,
             }),
         );
 
@@ -1480,6 +1496,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
+        let room = self.handle_room()?;
         if extensions.secctx.is_some() {
             unimplemented!("SECURITY_CTX is not supported and should not be used by the guest");
         }
@@ -1508,6 +1525,7 @@ impl FileSystem for PassthroughFs {
             file: RwLock::new(file),
             append_only,
             exported: Default::default(),
+            _room: room,
         };
 
         self.handles.write().unwrap().insert(handle, Arc::new(data));
