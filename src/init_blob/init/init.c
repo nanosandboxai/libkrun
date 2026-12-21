@@ -2158,6 +2158,23 @@ int main(int argc, char **argv)
     config_parse_file(&config_argv, &config_workdir, &config_uid, &config_gid,
                       config_file);
 
+#if __linux__
+    /*
+     * nanosandbox: the host writes the workload-user file (KRUN_CONFIG,
+     * `/.nanosb_user.json`) into the shared rootfs, where it may show the
+     * host user's uid, which can be the workload's own. The root exec agent
+     * reads it to pick the uid for exec sessions, so the workload must never
+     * be able to rewrite it: make it root-owned and read-only before any
+     * workload process exists (activity-monitoring design §6.6, item 3).
+     */
+    if (getenv("KRUN_NEXT_MODE") && config_uid) {
+        if (chown(config_file, 0, 0) != 0 || chmod(config_file, 0444) != 0) {
+            printf("Warning: cannot make %s root-owned: %s\n", config_file,
+                   strerror(errno));
+        }
+    }
+#endif
+
 #if __FreeBSD__
     if (config_file_mounted) {
         unmount_config_iso();
