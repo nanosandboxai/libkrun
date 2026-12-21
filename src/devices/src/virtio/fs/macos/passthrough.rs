@@ -33,7 +33,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::stale::{Answer, Kind, Names, Request, SentBack, Told, Version};
+use super::super::stale::{Answer, Kind, Names, Request, SentBack, Size, Told, Version};
 
 const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
 const SECURITY_CAPABILITY: &[u8] = b"security.capability\0";
@@ -1048,7 +1048,7 @@ impl PassthroughFs {
     fn entry(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
         let entry = self.find(ctx, parent, name)?;
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.told.attributes(version(&entry.attr), ctx.pid as u32);
+            self.told(&ctx, data, version(&entry.attr));
         }
         Ok(entry)
     }
@@ -1087,6 +1087,12 @@ impl PassthroughFs {
         if let Some(data) = data.filter(|_| inodes.get(&inode).is_none()) {
             self.names.forget_inode(inode, &data.told);
         }
+    }
+
+    /// The guest gets these attributes in the reply.
+    fn told(&self, ctx: &Context, data: &InodeData, version: Version) {
+        let cached = matches!(self.cfg.cache_policy, CachePolicy::Always);
+        data.told.attributes(version, ctx.pid as u32, cached);
     }
 
     /// How to answer a request for `inode` when what the guest knows is `stale`.
@@ -1181,9 +1187,9 @@ impl PassthroughFs {
     /// Before an open, which must not truncate the wrong file: is what the guest knows
     /// still so? See `moved()` and `Told::changed()`; the size does not matter to an open
     /// that truncates, nor to a folder.
-    /// Returns with the answer whether the guest's size of the file is wrong, for an open
-    /// that is served all the same: its kernel had no name to look up, and goes by that size
-    /// until its attributes time out.
+    /// Returns with the answer whether the guest's size of the file can be wrong, for an
+    /// open that is served all the same: its kernel had no name to look up, or may have
+    /// dropped the new size.
     fn check_stale(&self, ctx: &Context, inode: Inode, sized: bool) -> io::Result<(Answer, bool)> {
         let data = self
             .inodes
@@ -1192,7 +1198,7 @@ impl PassthroughFs {
             .get(&inode)
             .cloned()
             .ok_or_else(ebadf)?;
-        let (mut gone, mut changed) = (false, false);
+        let (mut gone, mut size) = (false, Size::Known);
         if sized {
             let mut st = MaybeUninit::<bindings::stat64>::zeroed();
             // Safe because the kernel only writes to `st`, and we check the return value.
@@ -1205,10 +1211,13 @@ impl PassthroughFs {
             let st = unsafe { st.assume_init() };
             gone = res < 0;
             let file = !gone && st.st_mode & libc::S_IFMT == libc::S_IFREG;
-            changed = file && data.told.changed(version(&st), ctx.pid as u32);
+            if file {
+                size = data.told.size(version(&st), ctx.pid as u32);
+            }
         }
-        let stale = gone || changed || self.moved(inode);
-        Ok((self.answer(ctx, inode, stale, Kind::Open), changed))
+        let stale = gone || size == Size::Old || self.moved(inode);
+        let answer = self.answer(ctx, inode, stale, Kind::Open);
+        Ok((answer, size != Size::Known))
     }
 
     fn do_open(
@@ -1324,7 +1333,8 @@ impl PassthroughFs {
         };
 
         if let Some(data) = self.inodes.read().unwrap().get(&inode) {
-            data.told.attributes(version(&st), ctx.pid as u32);
+            data.told.back(ctx.pid as u32);
+            self.told(ctx, data, version(&st));
         }
 
         Ok((st, self.cfg.attr_timeout))
@@ -1837,7 +1847,8 @@ impl FileSystem for PassthroughFs {
             r => r?,
         };
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.told.attributes(version(&entry.attr), ctx.pid as u32);
+            data.told.back(ctx.pid as u32);
+            self.told(&ctx, data, version(&entry.attr));
             data.told.found();
         }
         Ok(entry)
@@ -2190,7 +2201,8 @@ impl FileSystem for PassthroughFs {
         let fd = open.file.read().unwrap().as_raw_fd();
         let st = fstat(&ctx, self.cfg.semantics, fd, false)?;
         if let Some(data) = self.inodes.read().unwrap().get(&inode) {
-            data.told.attributes(version(&st), ctx.pid as u32);
+            data.told.back(ctx.pid as u32);
+            self.told(&ctx, data, version(&st));
         }
         Ok((st, self.cfg.attr_timeout))
     }

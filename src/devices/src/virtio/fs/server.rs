@@ -815,7 +815,8 @@ impl<F: FileSystem + Sync> Server<F> {
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             // The guest's kernel asks for these itself, before a chown or truncate, and
-            // drops the error: the ESTALE is for the request that comes after it.
+            // drops the error: the ESTALE is for the request that comes after it. A
+            // program that asks by path gets "no such file" once instead.
             Err(e) if name.starts_with(b"security.") => reply_error(e, in_header.unique, w),
             Err(e) => {
                 let e = {
@@ -963,6 +964,7 @@ impl<F: FileSystem + Sync> Server<F> {
             | FsOptions::MAX_PAGES
             | FsOptions::SUBMOUNTS
             | FsOptions::HANDLE_KILLPRIV_V2
+            | FsOptions::DIRECT_IO_ALLOW_MMAP
             | FsOptions::INIT_EXT;
 
         if allow_idmap {

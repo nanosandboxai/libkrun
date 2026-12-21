@@ -181,6 +181,9 @@ const HAS_INODE_DAX: u64 = 1 << 33;
 /// and mknod (single group that matches parent)
 const CREATE_SUPP_GROUP: u64 = 1 << 34;
 
+/// Allow shared mmap of files that are opened with `FOPEN_DIRECT_IO`.
+const DIRECT_IO_ALLOW_MMAP: u64 = 1 << 36;
+
 /// We need this for idmapped mounts support
 const ALLOW_IDMAP: u64 = 1 << 40;
 
@@ -434,6 +437,10 @@ bitflags! {
         /// Add supplementary groups info to create, mkdir, symlink
         /// and mknod (single group that matches parent).
         const CREATE_SUPP_GROUP = CREATE_SUPP_GROUP;
+
+        /// Indicates that shared mmap also works for files that are opened with
+        /// `OpenOptions::DIRECT_IO`.
+        const DIRECT_IO_ALLOW_MMAP = DIRECT_IO_ALLOW_MMAP;
 
         /// Indicates if idmapped mounts are allowed for virtiofs.
         const ALLOW_IDMAP = ALLOW_IDMAP;

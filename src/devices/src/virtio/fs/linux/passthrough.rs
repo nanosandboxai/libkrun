@@ -27,7 +27,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::stale::{Answer, Kind, Names, Request, SentBack, Told, Version};
+use super::super::stale::{Answer, Kind, Names, Request, SentBack, Size, Told, Version};
 
 const CURRENT_DIR_CSTR: &[u8] = b".\0";
 const PARENT_DIR_CSTR: &[u8] = b"..\0";
@@ -187,7 +187,8 @@ fn stat(f: &File) -> io::Result<libc::stat64> {
 }
 
 /// What the kernel knows, without asking a server: on a network file system it would have
-/// to write back everything first.
+/// to write back everything first. The time may then be another later,
+/// which costs an ESTALE.
 fn stat_cached(f: &File) -> io::Result<libc::stat64> {
     const AT_STATX_DONT_SYNC: libc::c_int = 0x4000;
     stat_with(f, AT_STATX_DONT_SYNC)
@@ -829,7 +830,7 @@ impl PassthroughFs {
     fn entry(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
         let entry = self.find(ctx, parent, name)?;
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.told.attributes(version(&entry.attr), ctx.pid as u32);
+            self.told(&ctx, data, version(&entry.attr));
         }
         Ok(entry)
     }
@@ -868,6 +869,12 @@ impl PassthroughFs {
         if let Some(data) = data.filter(|_| inodes.get(&inode).is_none()) {
             self.names.forget_inode(inode, &data.told);
         }
+    }
+
+    /// The guest gets these attributes in the reply.
+    fn told(&self, ctx: &Context, data: &InodeData, version: Version) {
+        let cached = matches!(self.cfg.cache_policy, CachePolicy::Always);
+        data.told.attributes(version, ctx.pid as u32, cached);
     }
 
     /// How to answer a request for `inode` when what the guest knows is `stale`.
@@ -953,9 +960,9 @@ impl PassthroughFs {
     /// renamed another one over: the guest would read the old content, and lose what it
     /// writes. See also `moved()` and `Told::changed()`; the size does not matter to an
     /// open that truncates, nor to a folder.
-    /// Returns whether the guest's size of the file is wrong, for an open
-    /// that is served all the same: its kernel had no name to look up, and goes by that size
-    /// until its attributes time out.
+    /// Returns whether the guest's size of the file can be wrong, for an
+    /// open that is served all the same: its kernel had no name to look up, or may have
+    /// dropped the new size.
     fn check_stale(&self, ctx: Context, inode: Inode, sized: bool) -> io::Result<bool> {
         let data = self
             .inodes
@@ -968,12 +975,15 @@ impl PassthroughFs {
         let file = st.st_mode & libc::S_IFMT == libc::S_IFREG;
         // Not `st_nlink == 0` for a file that is gone: some file systems report that for
         // every file, and `moved()` sees it by its names.
-        let changed = file && sized && data.told.changed(version(&st), ctx.pid as u32);
-        let stale = changed || self.moved(inode);
+        let size = match file && sized {
+            true => data.told.size(version(&st), ctx.pid as u32),
+            false => Size::Known,
+        };
+        let stale = size == Size::Old || self.moved(inode);
         if self.answer(&ctx, inode, stale, Kind::Open) == Answer::SendBack {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
-        Ok(changed)
+        Ok(size != Size::Known)
     }
 
     fn do_open(
@@ -1078,7 +1088,8 @@ impl PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let st = stat(&data.file)?;
-        data.told.attributes(version(&st), ctx.pid as u32);
+        data.told.back(ctx.pid as u32);
+        self.told(&ctx, &data, version(&st));
 
         Ok((st, self.cfg.attr_timeout))
     }
@@ -1281,7 +1292,8 @@ impl FileSystem for PassthroughFs {
             r => r?,
         };
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.told.attributes(version(&entry.attr), ctx.pid as u32);
+            data.told.back(ctx.pid as u32);
+            self.told(&ctx, data, version(&entry.attr));
             data.told.found();
         }
         Ok(entry)

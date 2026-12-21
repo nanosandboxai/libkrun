@@ -158,25 +158,40 @@ struct State {
     names: Vec<Name>,
     /// When a lookup led here last. Not the time of a name, which other requests set too.
     looked_up: Option<Instant>,
-    /// The last reply that changed `version`, while the guest may not have taken it in.
+    /// When `version` was last in a reply.
+    told: Option<Instant>,
+    /// Set while the guest may not have the size of `version`.
     news: Option<News>,
 }
 
-/// A reply with other attributes than the guest had. It only counts once the thread it
-/// went to has run again: until then, the others still go by the old ones.
+/// The size in the last reply was another than the guest had. It only counts once the
+/// guest has taken it in: until then, all its threads go by the old one.
+///
+/// The guest's kernel drops a reply if it has taken in another one for the same inode since
+/// it sent the request. So one that comes back does not have the new size for sure: a
+/// reply with the old one, sent to another thread before, may have been last. Once all of
+/// those are taken in, every further reply has the new size, and so has the guest after
+/// the first of them, whether that one was taken or dropped for another.
 #[derive(Debug)]
 struct News {
-    at: Instant,
-    /// The threads that were told, or as many as it takes for one to come back soon. The
-    /// next request of any shows that the guest has it.
-    threads: Vec<u32>,
+    /// When all replies with an old size are taken in.
+    settled: Instant,
+    /// Threads that were told the new size. They need not look it up again.
+    told: Vec<u32>,
+    /// Those that were told after `settled`, or as many as it takes for one to come back
+    /// soon. The next request of any shows that the guest has it.
+    proof: Vec<u32>,
 }
 
-/// How long to wait for that. A thread that only asked for the attributes may have no
-/// more requests.
-const TAKEN_IN_AFTER: Duration = Duration::from_secs(5);
+/// How long it can take the guest to take in a reply, and to deliver a request.
+const TAKEN_IN_WITHIN: Duration = Duration::from_secs(1);
 
-const MAX_TOLD_THREADS: usize = 8;
+/// The guest asks again by itself when the attributes have timed out, counted from the
+/// last reply with an old size.
+const ASKS_AGAIN_AFTER: Duration = Duration::from_secs(5);
+
+const MAX_TOLD: usize = 256;
+const MAX_PROOF: usize = 8;
 
 /// What changes when a file's content does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,23 +202,48 @@ pub(super) struct Version {
 }
 
 impl Told {
-    /// The guest gets these attributes in a reply to its thread `pid`.
-    pub(super) fn attributes(&self, version: Version, pid: u32) {
+    /// The guest gets these attributes in a reply to its thread `pid`. `cached` says that
+    /// its kernel keeps the content of a file over an open, unless the times change.
+    pub(super) fn attributes(&self, version: Version, pid: u32, cached: bool) {
+        self.attributes_at(version, pid, cached, Instant::now());
+    }
+
+    fn attributes_at(&self, version: Version, pid: u32, cached: bool, now: Instant) {
         let mut state = self.0.lock().unwrap();
-        state.taken_in(pid);
-        // The first ones replace nothing.
-        if state.version.is_some_and(|told| told != version) {
+        // The first ones replace nothing, and another time alone does no harm.
+        let old = state.version.replace(version);
+        if old.is_some_and(|old| old.size != version.size || cached && old != version) {
+            let last = state.told.map_or(now, |at| at + TAKEN_IN_WITHIN);
             state.news = Some(News {
-                at: Instant::now(),
-                threads: Vec::new(),
+                settled: last.max(now),
+                told: Vec::new(),
+                proof: Vec::new(),
             });
         }
-        state.version = Some(version);
+        state.told = Some(now);
         // Thread 0 stands for many.
         if let Some(news) = state.news.as_mut().filter(|_| pid != 0) {
-            if news.threads.len() < MAX_TOLD_THREADS {
-                news.threads.push(pid);
+            if news.told.len() < MAX_TOLD && !news.told.contains(&pid) {
+                news.told.push(pid);
             }
+            if now >= news.settled && news.proof.len() < MAX_PROOF {
+                news.proof.push(pid);
+            }
+        }
+    }
+
+    /// The thread `pid` sends another request, so it has taken in the replies before.
+    pub(super) fn back(&self, pid: u32) {
+        self.0.lock().unwrap().back(pid, Instant::now());
+    }
+
+    /// As if the last replies were a second ago.
+    #[cfg(test)]
+    pub(super) fn wait(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.told = state.told.map(|at| at - TAKEN_IN_WITHIN);
+        if let Some(news) = &mut state.news {
+            news.settled -= TAKEN_IN_WITHIN;
         }
     }
 
@@ -276,22 +316,44 @@ impl Told {
         names.map(|n| (n.parent, n.name.clone())).collect()
     }
 
-    /// Whether the guest's thread `pid` may go by an old size of the file, which is as
-    /// `now`: the host changed it since the guest was told, or the guest was told, but has
-    /// not taken it in yet. A file that grew is then read up to its old end, and a program
-    /// that edits it writes the rest away. Looking the name up brings the new attributes.
-    pub(super) fn changed(&self, now: Version, pid: u32) -> bool {
+    /// What the guest's thread `pid` may go by when it opens the file, which is as `now`.
+    pub(super) fn size(&self, now: Version, pid: u32) -> Size {
+        self.size_at(now, pid, Instant::now())
+    }
+
+    fn size_at(&self, now: Version, pid: u32, at: Instant) -> Size {
         let mut state = self.0.lock().unwrap();
-        state.taken_in(pid);
-        state.news.is_some() || state.version.is_some_and(|told| told != now)
+        state.back(pid, at);
+        if state.version.is_some_and(|told| told != now) {
+            return Size::Old;
+        }
+        match &state.news {
+            None => Size::Known,
+            // A lookup now would settle it, unless there has been one.
+            Some(news) if at >= news.settled && news.proof.is_empty() => Size::Old,
+            Some(news) if news.told.contains(&pid) => Size::Unsure,
+            Some(_) => Size::Old,
+        }
     }
 }
 
+/// What the guest knows of a file's size. If it goes by an old one, a file that grew is
+/// read up to its old end, and a program that edits it writes the rest away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Size {
+    Known,
+    /// The thread was told, but the guest may have dropped that, and asking again proves no
+    /// more yet. Direct I/O does not go by the size.
+    Unsure,
+    /// The host changed the file since, or another thread was told. Looking the name up
+    /// brings the new attributes.
+    Old,
+}
+
 impl State {
-    /// The thread `pid` is back with another request.
-    fn taken_in(&mut self, pid: u32) {
+    fn back(&mut self, pid: u32, now: Instant) {
         self.news
-            .take_if(|news| news.threads.contains(&pid) || news.at.elapsed() >= TAKEN_IN_AFTER);
+            .take_if(|news| news.proof.contains(&pid) || now >= news.settled + ASKS_AGAIN_AFTER);
     }
 }
 
@@ -453,60 +515,96 @@ mod tests {
     #[test]
     fn a_change_is_one_the_guest_was_not_told() {
         let t = Told::default();
-        assert!(!t.changed(version(1, 0), 1));
-        t.attributes(version(1, 0), 1);
-        assert!(!t.changed(version(1, 0), 1));
-        assert!(t.changed(version(2, 0), 1) && t.changed(version(1, 7), 1));
+        let told = |v| t.attributes(v, 1, false);
+        let changed = |v| t.size(v, 1) == Size::Old;
+        assert!(!changed(version(1, 0)));
+        told(version(1, 0));
+        assert!(!changed(version(1, 0)));
+        assert!(changed(version(2, 0)) && changed(version(1, 7)));
         // The guest's own write is no surprise to it.
         t.wrote(3, version(3, 8));
-        assert!(!t.changed(version(3, 8), 1));
+        assert!(!changed(version(3, 8)));
         t.wrote(2, version(3, 9));
-        assert!(!t.changed(version(3, 9), 1));
+        assert!(!changed(version(3, 9)));
         // What the host does after that is, though, and what it did before.
-        assert!(t.changed(version(5, 10), 1));
+        assert!(changed(version(5, 10)));
         t.wrote(4, version(6, 11));
-        assert!(t.changed(version(6, 11), 1));
-        t.attributes(version(6, 11), 1);
+        assert!(changed(version(6, 11)));
+        told(version(6, 11));
         t.wrote(6, version(4, 12));
-        assert!(t.changed(version(4, 12), 1));
+        assert!(changed(version(4, 12)));
         t.emptied(version(0, 13));
-        assert!(!t.changed(version(0, 13), 1) && t.changed(version(1, 14), 1));
+        assert!(!changed(version(0, 13)) && changed(version(1, 14)));
         t.emptied(version(2, 15));
-        assert!(t.changed(version(2, 15), 1));
+        assert!(changed(version(2, 15)));
     }
 
     #[test]
-    fn what_was_told_counts_once_a_thread_is_back() {
+    fn a_new_size_counts_once_the_guest_has_it() {
+        use Size::{Known, Old, Unsure};
         let t = Told::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
         let (old, new) = (version(1, 0), version(2, 0));
-        t.attributes(old, 1);
+        let told = |v, pid, ms| t.attributes_at(v, pid, false, at(ms));
         // The first attributes replace nothing.
-        assert!(!t.changed(old, 2));
-        t.attributes(new, 1);
-        // The others wait for the first that comes back.
-        assert!(t.changed(new, 2) && t.changed(new, 3));
-        t.attributes(new, 2);
-        assert!(t.changed(new, 3) && t.changed(new, 0));
-        assert!(!t.changed(new, 2) && !t.changed(new, 3));
-        // It also is if it asks for the attributes again.
-        t.attributes(old, 1);
-        assert!(t.changed(old, 2));
-        t.attributes(old, 1);
-        assert!(!t.changed(old, 2));
-        // Nobody comes back: only for a while. Thread 0 stands for many.
-        t.attributes(new, 0);
-        assert!(t.changed(new, 0) && t.changed(new, 2));
-        t.0.lock().unwrap().news.as_mut().unwrap().at -= TAKEN_IN_AFTER;
-        assert!(!t.changed(new, 2));
-        // The guest's own write is known to it, and many threads do not add up.
-        t.wrote(3, version(3, 8));
-        assert!(!t.changed(version(3, 8), 2));
-        t.attributes(old, 1);
-        for pid in 10..100 {
-            t.attributes(old, pid);
+        told(old, 1, 0);
+        assert_eq!(t.size_at(old, 2, at(0)), Known);
+        // Nobody was told the old size lately: the first that comes back proves it.
+        told(new, 1, 2000);
+        assert_eq!(t.size_at(new, 2, at(2001)), Old);
+        assert_eq!(t.size_at(new, 1, at(2002)), Known);
+        assert_eq!(t.size_at(new, 2, at(2003)), Known);
+
+        // 2 was told the old size just before 1 the new one. The guest may take in the
+        // reply to 2 first and drop the one to 1, which then is back with the old size.
+        told(new, 2, 2100);
+        told(old, 1, 2101);
+        assert_eq!(t.size_at(old, 1, at(2102)), Unsure);
+        assert_eq!(t.size_at(old, 3, at(2103)), Old);
+        told(old, 3, 2104);
+        assert_eq!(t.size_at(old, 3, at(2105)), Unsure);
+        // A reply from after the last old one is taken in counts, not the thread's return.
+        assert_eq!(t.size_at(old, 1, at(3099)), Unsure);
+        assert_eq!(t.size_at(old, 1, at(3200)), Old);
+        told(old, 1, 3201);
+        assert_eq!(t.size_at(old, 4, at(3202)), Old);
+        assert_eq!(t.size_at(old, 1, at(3203)), Known);
+        assert_eq!(t.size_at(old, 4, at(3204)), Known);
+
+        // Changed twice: counted from the last other size. Thread 0 stands for many.
+        told(new, 0, 9000);
+        told(old, 0, 9500);
+        assert_eq!(t.size_at(old, 0, at(9999)), Old);
+        assert_eq!(t.size_at(old, 0, at(10000 + 4999)), Old);
+        // Nobody came back; the guest asks by itself now.
+        assert_eq!(t.size_at(old, 0, at(10000 + 5000)), Known);
+    }
+
+    #[test]
+    fn what_opens_the_wait_and_what_does_not() {
+        let t = Told::default();
+        let news = || t.0.lock().unwrap().news.is_some();
+        t.attributes(version(1, 0), 1, false);
+        // Another time, unless the guest keeps the content by it; its own write; O_TRUNC.
+        t.attributes(version(1, 1), 1, false);
+        t.wrote(5, version(5, 2));
+        t.attributes(version(5, 2), 1, false);
+        assert!(!news());
+        t.attributes(version(5, 3), 1, true);
+        assert!(news());
+        t.emptied(version(0, 4));
+        assert!(!news());
+        t.attributes(version(7, 5), 1, false);
+        assert!(news());
+        // Many threads do not add up.
+        t.0.lock().unwrap().news.as_mut().unwrap().settled = Instant::now();
+        for pid in 1..1000 {
+            t.attributes(version(7, 5), pid, false);
         }
         let state = t.0.lock().unwrap();
-        assert_eq!(state.news.as_ref().unwrap().threads.len(), MAX_TOLD_THREADS);
+        let n = state.news.as_ref().unwrap();
+        assert_eq!((n.told.len(), n.proof.len()), (MAX_TOLD, MAX_PROOF));
     }
 
     #[test]

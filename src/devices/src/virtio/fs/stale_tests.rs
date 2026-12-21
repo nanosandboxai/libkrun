@@ -709,6 +709,8 @@ fn a_file_without_a_name_is_read_to_its_end() {
         assert!(open(0).unwrap().1.contains(OpenOptions::DIRECT_IO));
     }
     // Once it knows, as before.
+    let data = s.fs.inodes.read().unwrap().get(&inode).cloned().unwrap();
+    data.told.wait();
     s.fs.getattr(ctx(), inode, None).unwrap();
     assert!(open(0).unwrap().1.is_empty());
     // An open that empties the file needs no size.
@@ -724,10 +726,13 @@ fn an_open_waits_for_what_another_thread_was_told() {
     let f = s.dir.join("f");
     std::fs::write(&f, "old").unwrap();
     let inode = s.lookup("f");
+    let data = s.fs.inodes.read().unwrap().get(&inode).cloned().unwrap();
     let by = |pid| Context { pid, ..ctx() };
     let lookup = |pid| s.fs.lookup(by(pid), fuse::ROOT_ID, c"f").unwrap().inode;
     let open = |pid| s.fs.open(by(pid), inode, false, 0);
+    let direct = |pid| open(pid).unwrap().1.contains(OpenOptions::DIRECT_IO);
     assert_eq!((lookup(1), errno(open(2))), (inode, 0));
+    data.told.wait();
 
     std::fs::write(&f, "a longer text").unwrap();
     assert_eq!(errno(open(1)), ESTALE);
@@ -735,22 +740,52 @@ fn an_open_waits_for_what_another_thread_was_told() {
     assert_eq!((errno(open(2)), errno(open(3))), (ESTALE, ESTALE));
     lookup(2);
     // The first to come back shows that the guest has it. No retry gets a second ESTALE.
-    let first = open(1).unwrap().1;
-    assert!(first.is_empty());
-    assert_eq!((errno(open(2)), errno(open(4))), (0, 0));
+    assert!(!direct(1) && !direct(2) && !direct(4));
     lookup(3);
-    assert_eq!(errno(open(3)), 0);
-    assert_eq!((errno(open(2)), errno(open(3))), (0, 0));
+    assert!(!direct(3) && !direct(2) && !direct(3));
 
     // The same after a stat, whose thread has no more requests.
+    data.told.wait();
     std::fs::write(&f, "an even longer text").unwrap();
     s.fs.getattr(by(1), inode, None).unwrap();
     assert_eq!(errno(open(2)), ESTALE);
     lookup(2);
-    assert_eq!((errno(open(2)), errno(open(3))), (0, 0));
+    assert!(!direct(2) && !direct(3));
     // Without a name, the file is read past the size.
+    data.told.wait();
     std::fs::write(&f, "the longest text of them all").unwrap();
     s.fs.getattr(by(1), inode, None).unwrap();
     assert_eq!(errno(open(2)), ESTALE);
-    assert!(open(2).unwrap().1.contains(OpenOptions::DIRECT_IO));
+    assert!(direct(2));
+}
+
+/// Two lookups are under way while the host saves the file: one is answered with the old
+/// size, one with the new. The guest's kernel may take in the old one first, and then it
+/// drops the new one. So the thread that was told the new size is not served as if the
+/// guest had it, until a reply that nothing can have overtaken.
+#[test]
+fn a_new_size_that_the_guest_may_have_dropped_is_not_relied_on() {
+    let s = Share::new("dropped");
+    let f = s.dir.join("f");
+    std::fs::write(&f, "old").unwrap();
+    let inode = s.lookup("f");
+    let data = s.fs.inodes.read().unwrap().get(&inode).cloned().unwrap();
+    let by = |pid| Context { pid, ..ctx() };
+    let lookup = |pid| s.fs.lookup(by(pid), fuse::ROOT_ID, c"f").unwrap().inode;
+    let open = |pid| s.fs.open(by(pid), inode, false, 0);
+    let direct = |pid| open(pid).unwrap().1.contains(OpenOptions::DIRECT_IO);
+    lookup(2);
+    std::fs::write(&f, "a longer text").unwrap();
+    lookup(1);
+    // Served, as it has been told, but not from what the guest has.
+    assert!(direct(1) && direct(1));
+    // Another thread is sent back once, and then the same.
+    assert_eq!(errno(open(3)), ESTALE);
+    lookup(3);
+    assert!(direct(3) && direct(1));
+    // Every reply with the old size is taken in by now.
+    data.told.wait();
+    assert_eq!(errno(open(1)), ESTALE);
+    lookup(1);
+    assert!(!direct(1) && !direct(3) && !direct(4));
 }
