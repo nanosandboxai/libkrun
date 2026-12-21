@@ -27,6 +27,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
+use super::super::stale::Stale;
 
 const CURRENT_DIR_CSTR: &[u8] = b".\0";
 const PARENT_DIR_CSTR: &[u8] = b"..\0";
@@ -50,6 +51,7 @@ struct InodeData {
     dev: u64,
     mnt_id: u64,
     refcount: AtomicU64,
+    stale: Stale,
 }
 
 struct HandleData {
@@ -698,8 +700,28 @@ impl PassthroughFs {
         Ok(())
     }
 
+    /// The descriptor of an inode still opens a file that the host removed or renamed
+    /// another one over. The guest would read the old content, and lose what it writes.
+    fn check_stale(&self, ctx: Context, inode: Inode) -> io::Result<()> {
+        let data = self
+            .inodes
+            .read()
+            .unwrap()
+            .get(&inode)
+            .cloned()
+            .ok_or_else(ebadf)?;
+        let st = stat(&data.file)?;
+        if st.st_mode & libc::S_IFMT == libc::S_IFREG
+            && data.stale.send_back(ctx.pid as u32, st.st_nlink == 0)
+        {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        Ok(())
+    }
+
     fn do_open(
         &self,
+        ctx: Context,
         inode: Inode,
         kill_priv: bool,
         mut flags: u32,
@@ -712,6 +734,8 @@ impl PassthroughFs {
             // work.
             flags &= !(libc::O_NOATIME as u32);
         }
+
+        self.check_stale(ctx, inode)?;
 
         let (file, append_only) = {
             let _killpriv_guard = if kill_priv {
@@ -928,6 +952,7 @@ impl FileSystem for PassthroughFs {
                 dev: st.st_dev,
                 mnt_id,
                 refcount: AtomicU64::new(2),
+                stale: Stale::default(),
             }),
         );
 
@@ -1035,6 +1060,7 @@ impl FileSystem for PassthroughFs {
                     dev: st.st_dev,
                     mnt_id,
                     refcount: AtomicU64::new(1),
+                    stale: Stale::default(),
                 }),
             );
 
@@ -1069,11 +1095,11 @@ impl FileSystem for PassthroughFs {
 
     fn opendir(
         &self,
-        _ctx: Context,
+        ctx: Context,
         inode: Inode,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        self.do_open(inode, false, flags | (libc::O_DIRECTORY as u32))
+        self.do_open(ctx, inode, false, flags | (libc::O_DIRECTORY as u32))
     }
 
     fn releasedir(
@@ -1164,12 +1190,12 @@ impl FileSystem for PassthroughFs {
 
     fn open(
         &self,
-        _ctx: Context,
+        ctx: Context,
         inode: Inode,
         kill_priv: bool,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        self.do_open(inode, kill_priv, flags)
+        self.do_open(ctx, inode, kill_priv, flags)
     }
 
     fn release(
@@ -2323,5 +2349,98 @@ mod tests {
              the server uid (the scoped_cred Drop regressed to restoring euid 0)"
         );
         Ok(())
+    }
+
+    /// A share of a new folder, as the guest's kernel would use it.
+    struct Share {
+        dir: std::path::PathBuf,
+        fs: PassthroughFs,
+    }
+
+    impl Share {
+        fn new(name: &str) -> Share {
+            let dir = std::env::temp_dir().join(format!("krun-fs-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg = Config {
+                root_dir: dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+            fs.init(FsOptions::empty()).unwrap();
+            Share { dir, fs }
+        }
+
+        fn lookup(&self, name: &str) -> Inode {
+            let name = CString::new(name).unwrap();
+            let entry = self.fs.lookup(ctx(), fuse::ROOT_ID, &name).unwrap();
+            entry.inode
+        }
+
+        /// Open and read as the guest would.
+        fn read(&self, inode: Inode) -> io::Result<String> {
+            use std::os::unix::fs::FileExt;
+            let (handle, _) = self.fs.open(ctx(), inode, false, libc::O_RDONLY as u32)?;
+            let handles = self.fs.handles.read().unwrap();
+            let file = handles[&handle.unwrap()].file.read().unwrap();
+            let mut buf = [0; 64];
+            let n = file.read_at(&mut buf, 0)?;
+            Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+        }
+    }
+
+    impl Drop for Share {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn ctx() -> Context {
+        Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        }
+    }
+
+    fn is_stale(r: io::Result<String>) -> bool {
+        r.unwrap_err().raw_os_error() == Some(libc::ESTALE)
+    }
+
+    #[test]
+    fn a_file_the_host_replaced_is_looked_up_again() {
+        let s = Share::new("replaced");
+        std::fs::write(s.dir.join("f"), "old").unwrap();
+        let old = s.lookup("f");
+        assert_eq!(s.read(old).unwrap(), "old");
+        std::fs::write(s.dir.join("n"), "new").unwrap();
+        std::fs::rename(s.dir.join("n"), s.dir.join("f")).unwrap();
+        assert!(is_stale(s.read(old)));
+        let new = s.lookup("f");
+        assert_ne!(new, old);
+        assert_eq!(s.read(new).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_deleted_file_that_is_still_open_can_be_opened_again() {
+        let s = Share::new("deleted");
+        std::fs::write(s.dir.join("f"), "text").unwrap();
+        let inode = s.lookup("f");
+        let name = CString::new("f").unwrap();
+        s.fs.unlink(ctx(), fuse::ROOT_ID, &name).unwrap();
+        // As through /proc/self/fd: the kernel repeats the open with the same inode.
+        assert!(is_stale(s.read(inode)));
+        assert_eq!(s.read(inode).unwrap(), "text");
+    }
+
+    #[test]
+    fn a_file_with_another_name_is_not_gone() {
+        let s = Share::new("links");
+        std::fs::write(s.dir.join("f"), "text").unwrap();
+        std::fs::hard_link(s.dir.join("f"), s.dir.join("g")).unwrap();
+        let inode = s.lookup("f");
+        std::fs::remove_file(s.dir.join("f")).unwrap();
+        assert_eq!(s.read(inode).unwrap(), "text");
+        assert_eq!(s.lookup("g"), inode);
     }
 }

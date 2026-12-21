@@ -245,7 +245,7 @@ impl<F: FileSystem + Sync> Server<F> {
                 };
                 reply_ok(Some(out), None, in_header.unique, w)
             }
-            Err(e) => reply_error(e, in_header.unique, w),
+            Err(e) => reply_error(inode_error(e), in_header.unique, w),
         }
     }
 
@@ -278,7 +278,7 @@ impl<F: FileSystem + Sync> Server<F> {
                 };
                 reply_ok(Some(out), None, in_header.unique, w)
             }
-            Err(e) => reply_error(e, in_header.unique, w),
+            Err(e) => reply_error(inode_error(e), in_header.unique, w),
         }
     }
 
@@ -291,7 +291,7 @@ impl<F: FileSystem + Sync> Server<F> {
                 // We need to disambiguate the option type here even though it is `None`.
                 reply_ok(None::<u8>, Some(&linkname), in_header.unique, w)
             }
-            Err(e) => reply_error(e, in_header.unique, w),
+            Err(e) => reply_error(inode_error(e), in_header.unique, w),
         }
     }
 
@@ -539,7 +539,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
                 reply_ok(Some(out), None, in_header.unique, w)
             }
-            Err(e) => reply_error(e, in_header.unique, w),
+            Err(e) => reply_error(inode_error(e), in_header.unique, w),
         }
     }
 
@@ -657,7 +657,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .statfs(Context::from(in_header), in_header.nodeid.into())
         {
             Ok(st) => reply_ok(Some(Kstatfs::from(st)), None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
+            Err(e) => reply_error(inode_error(e), in_header.unique, w),
         }
     }
 
@@ -741,7 +741,7 @@ impl<F: FileSystem + Sync> Server<F> {
             flags,
         ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
+            Err(e) => reply_error(inode_error(e), in_header.unique, w),
         }
     }
 
@@ -779,7 +779,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
                 reply_ok(Some(out), None, in_header.unique, w)
             }
-            Err(e) => reply_error(e, in_header.unique, w),
+            Err(e) => reply_error(inode_error(e), in_header.unique, w),
         }
     }
 
@@ -807,7 +807,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
                 reply_ok(Some(out), None, in_header.unique, w)
             }
-            Err(e) => reply_error(e, in_header.unique, w),
+            Err(e) => reply_error(inode_error(e), in_header.unique, w),
         }
     }
 
@@ -827,7 +827,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .removexattr(Context::from(in_header), in_header.nodeid.into(), name)
         {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
+            Err(e) => reply_error(inode_error(e), in_header.unique, w),
         }
     }
 
@@ -965,7 +965,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
                 reply_ok(Some(out), None, in_header.unique, w)
             }
-            Err(e) => reply_error(e, in_header.unique, w),
+            Err(e) => reply_error(inode_error(e), in_header.unique, w),
         }
     }
 
@@ -1107,7 +1107,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .access(Context::from(in_header), in_header.nodeid.into(), mask)
         {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
+            Err(e) => reply_error(inode_error(e), in_header.unique, w),
         }
     }
 
@@ -1479,6 +1479,17 @@ fn reply_ok<T: ByteValued>(
 
     debug_assert_eq!(len, w.bytes_written());
     Ok(w.bytes_written())
+}
+
+/// The error of a request that names an inode and nothing else. "No such file" then
+/// means that the host removed the file, or renamed another one over it, since the
+/// guest looked it up. ESTALE says so: the guest's kernel looks the name up again and
+/// repeats the system call, instead of failing until its entry times out.
+fn inode_error(e: io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(bindings::LINUX_ENOENT) => io::Error::from_raw_os_error(bindings::LINUX_ESTALE),
+        _ => e,
+    }
 }
 
 fn reply_error(e: io::Error, unique: u64, mut w: Writer) -> Result<usize> {

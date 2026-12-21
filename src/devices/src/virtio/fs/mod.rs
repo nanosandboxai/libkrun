@@ -10,6 +10,7 @@ mod multikey;
 mod null_fs;
 mod read_only;
 mod server;
+mod stale;
 pub mod virtual_entry;
 mod worker;
 

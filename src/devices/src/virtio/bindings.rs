@@ -5,6 +5,8 @@ pub const LINUX_EACCES: libc::c_int = 13;
 pub const LINUX_ENODATA: libc::c_int = 61;
 pub const LINUX_ENOSYS: libc::c_int = 38;
 pub const LINUX_ENOTEMPTY: libc::c_int = 39;
+pub const LINUX_ENOENT: libc::c_int = 2;
+pub const LINUX_ESTALE: libc::c_int = 116;
 
 pub const LINUX_O_APPEND: libc::c_int = 1024;
 pub const LINUX_O_CLOEXEC: libc::c_int = 0x80000;
