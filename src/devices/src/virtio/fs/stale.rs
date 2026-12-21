@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::io;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -390,11 +391,21 @@ impl Names {
         }
     }
 
+    /// Room for `name` in `parent`, which leads to `inode` if the guest knows that already.
+    pub(super) fn room(&self, parent: u64, name: &CStr, inode: Option<u64>) -> io::Result<Charge> {
+        let bytes = budget::name(name.to_bytes().len());
+        match inode.is_some() && self.get(parent, name) == inode {
+            true => Ok(self.budget.count(bytes)),
+            false => self.budget.take(bytes),
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        self.all.lock().unwrap().clear();
+    }
+
     /// The guest looked `name` up in `parent`, and it led to `inode`.
-    pub(super) fn found(&self, parent: u64, name: &CStr, inode: u64, told: &Told) {
-        // Here and in `Told`.
-        let len = name.to_bytes().len();
-        let room = self.budget.count(budget::NAME + 2 * len);
+    pub(super) fn found(&self, parent: u64, name: &CStr, inode: u64, told: &Told, room: Charge) {
         let mut names = self.all.lock().unwrap();
         for dropped in told.found_by(parent, name, room) {
             remove_if(&mut names, dropped, inode);
@@ -707,7 +718,7 @@ mod tests {
         let (all, s) = (Names::new(&budget::VM), Told::default());
         let (f, g) = (c"f", c"g");
         for (parent, name) in [(1, f), (1, g), (1, f), (2, f)] {
-            all.found(parent, name, 9, &s);
+            all.found(parent, name, 9, &s, budget::VM.count(1));
         }
         let minute = Duration::from_secs(60);
         let names = vec![(1, g.to_owned()), (1, f.to_owned()), (2, f.to_owned())];
@@ -721,14 +732,14 @@ mod tests {
         assert_eq!(all.get(1, g), Some(9));
         s.0.lock().unwrap().names[0].at -= KEEP_OTHER_NAMES;
         for i in 10..110 {
-            all.found(i, f, 9, &s);
+            all.found(i, f, 9, &s, budget::VM.count(1));
         }
         assert_eq!(s.names(minute).len(), MAX_NAMES);
         assert_eq!(all.all.lock().unwrap().len(), MAX_NAMES);
         assert_eq!((all.get(1, g), all.get(109, f)), (None, Some(9)));
         // A name that leads to another file now stays that one's.
         let other = Told::default();
-        all.found(109, f, 10, &other);
+        all.found(109, f, 10, &other, budget::VM.count(1));
         all.forget_inode(9, &s);
         assert_eq!(all.all.lock().unwrap().len(), 1);
         assert_eq!(all.get(109, f), Some(10));

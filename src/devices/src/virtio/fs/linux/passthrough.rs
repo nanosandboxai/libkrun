@@ -183,6 +183,19 @@ fn einval() -> io::Error {
     io::Error::from_raw_os_error(libc::EINVAL)
 }
 
+/// For a name in a listing of which nothing more is said.
+fn no_entry() -> Entry {
+    Entry {
+        inode: 0,
+        generation: 0,
+        // Safe because zeroed is a value of it, and the guest ignores it.
+        attr: unsafe { std::mem::zeroed() },
+        attr_flags: 0,
+        attr_timeout: Duration::ZERO,
+        entry_timeout: Duration::ZERO,
+    }
+}
+
 fn version(st: &libc::stat64) -> Version {
     Version {
         size: st.st_size,
@@ -887,6 +900,8 @@ impl PassthroughFs {
             mnt_id,
         };
         let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
+        let known = data.as_ref().map(|d| d.inode);
+        let name_room = self.names.room(parent, name, known)?;
 
         let inode = if let Some(data) = data {
             // Matches with the release store in `forget`.
@@ -928,7 +943,7 @@ impl PassthroughFs {
         if let Some(data) = self.inodes.read().unwrap().get(&inode) {
             // Not the way back up, or a folder would be known by each one in it.
             if !matches!(name.to_bytes(), b"." | b"..") {
-                self.names.found(parent, name, inode, &data.told);
+                self.names.found(parent, name, inode, &data.told, name_room);
             }
         }
 
@@ -1109,6 +1124,23 @@ impl PassthroughFs {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
         Ok(size != Size::Known)
+    }
+
+    /// Before something is made that the guest then knows: is there room for it?
+    fn room_to_make(&self, name: &CStr) -> io::Result<()> {
+        let bytes = size_of::<InodeData>() + budget::INODE + budget::name(name.to_bytes().len());
+        self.budget.check(bytes)?;
+        // And a descriptor? The system gives the lowest number that is free.
+        // Safe because it only makes a descriptor, which is closed again.
+        let fd = unsafe { libc::fcntl(self.proc_self_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe { libc::close(fd) };
+        match fd >= self.first_for_handles {
+            true => Err(io::Error::from_raw_os_error(libc::ENFILE)),
+            false => Ok(()),
+        }
     }
 
     fn handle_room(&self) -> io::Result<Charge> {
@@ -1398,6 +1430,7 @@ impl FileSystem for PassthroughFs {
     fn destroy(&self) {
         self.handles.write().unwrap().clear();
         self.inodes.write().unwrap().clear();
+        self.names.clear();
     }
 
     fn statfs(&self, _ctx: Context, inode: Inode) -> io::Result<libc::statvfs64> {
@@ -1488,6 +1521,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        self.room_to_make(name)?;
         if extensions.secctx.is_some() {
             unimplemented!("SECURITY_CTX is not supported and should not be used by the guest");
         }
@@ -1538,7 +1572,13 @@ impl FileSystem for PassthroughFs {
         self.do_readdir(inode, handle, size, offset, |dir_entry| {
             // The name comes without a '\0' at its end.
             let name = CString::new(dir_entry.name).map_err(|_| einval())?;
-            let entry = self.entry(ctx, inode, &name)?;
+            // The guest's kernel knows these, and does not take them in.
+            let entry = match dir_entry.name {
+                b"." | b".." => no_entry(),
+                // Without room for it, or if it has just gone, the name alone: the guest
+                // looks it up if it needs it.
+                _ => self.entry(ctx, inode, &name).unwrap_or_else(|_| no_entry()),
+            };
 
             add_entry(dir_entry, entry)
         })
@@ -1578,6 +1618,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
+        self.room_to_make(name)?;
         let room = self.handle_room()?;
         if extensions.secctx.is_some() {
             unimplemented!("SECURITY_CTX is not supported and should not be used by the guest");
@@ -1898,6 +1939,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        self.room_to_make(name)?;
         if extensions.secctx.is_some() {
             unimplemented!("SECURITY_CTX is not supported and should not be used by the guest");
         }
@@ -1936,6 +1978,7 @@ impl FileSystem for PassthroughFs {
         newparent: Inode,
         newname: &CStr,
     ) -> io::Result<Entry> {
+        self.room_to_make(newname)?;
         let data = self.shared_inode(inode)?;
         let new_inode = self.shared_inode(newparent)?;
 
@@ -1967,6 +2010,7 @@ impl FileSystem for PassthroughFs {
         name: &CStr,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        self.room_to_make(name)?;
         // Set security context on symlink.
         if extensions.secctx.is_some() {
             unimplemented!("SECURITY_CTX is not supported and should not be used by the guest");

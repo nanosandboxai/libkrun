@@ -406,6 +406,77 @@ fn a_guest_that_forgets_nothing_runs_out_of_room() {
     assert_eq!(budget.used(), 0);
 }
 
+/// At the limit nothing is made that the guest could not be told of, a listing still has
+/// all names, and what the guest knows needs no more room. All is given back at the end.
+#[test]
+fn at_the_limit_nothing_is_left_half_done() {
+    let mut s = Share::new("half");
+    for i in 0..30 {
+        std::fs::write(s.dir.join(format!("f{i}")), "text").unwrap();
+    }
+    for i in 0..7 {
+        std::fs::hard_link(s.dir.join("f0"), s.dir.join(format!("again{i}"))).unwrap();
+    }
+    let budget = Budget::with_limit(20 * 800);
+    s.fs.budget = budget;
+    s.fs.names = Names::new(budget);
+    let root = fuse::ROOT_ID;
+    let handle = s.fs.opendir(ctx(), root, 0).unwrap().0.unwrap();
+    let f0 = s.lookup("f0");
+    let mut n = 0;
+    while (s
+        .fs
+        .lookup(ctx(), root, &CString::new(format!("f{n}")).unwrap()))
+    .is_ok()
+    {
+        n += 1;
+    }
+    assert!((10..25).contains(&n), "{n}");
+    let ext = Extensions::default;
+    let count = || std::fs::read_dir(&s.dir).unwrap().count();
+    let before = count();
+    assert!(s.fs.mkdir(ctx(), root, c"d", 0o755, 0, ext()).is_err());
+    assert!(s.fs.symlink(ctx(), c"x", root, c"l", ext()).is_err());
+    let file = libc::S_IFREG as u32 | 0o644;
+    assert!(s.fs.mknod(ctx(), root, c"m", file, 0, 0, ext()).is_err());
+    assert!(s
+        .fs
+        .create(ctx(), root, c"c", 0o644, false, 1, 0, ext())
+        .is_err());
+    assert!(s.fs.link(ctx(), f0, root, c"h").is_err());
+    assert_eq!(count(), before);
+    // Another name of a known file needs room, too; the known one does not.
+    let again = (0..7).filter(|i| {
+        let name = CString::new(format!("again{i}")).unwrap();
+        s.fs.lookup(ctx(), root, &name).is_ok()
+    });
+    assert!(again.count() < 4 && budget.used() <= 20 * 800);
+    assert_eq!(s.lookup("f0"), f0);
+    let (mut names, mut known) = (0, 0);
+    let mut offset = 0;
+    loop {
+        let start = names;
+        let listed =
+            s.fs.readdirplus(ctx(), root, handle, 1 << 16, offset, |d, e| {
+                names += 1;
+                known += usize::from(e.inode != 0);
+                offset = d.offset;
+                Ok(100)
+            });
+        listed.unwrap();
+        if names == start {
+            break;
+        }
+    }
+    assert!(
+        names >= before && known > 5 && known < names,
+        "{names} {known}"
+    );
+    s.fs.releasedir(ctx(), root, 0, handle).unwrap();
+    s.fs.destroy();
+    assert_eq!(budget.used(), 0);
+}
+
 /// The server has a descriptor for each file that the guest knows. When they run out, a
 /// new file is an error, and those the guest knows can still be opened. In a process of
 /// its own, as the limit is that of the process.

@@ -162,6 +162,17 @@ impl DirStream {
     }
 }
 
+impl Drop for InodeData {
+    /// The descriptor of a file that the guest or the host removed.
+    fn drop(&mut self) {
+        let fd = self.unlinked_fd.load(Ordering::Acquire);
+        if fd >= 0 {
+            // Safe because nobody else has it.
+            unsafe { libc::close(fd as RawFd) };
+        }
+    }
+}
+
 struct HandleData {
     inode: Inode,
     file: RwLock<File>,
@@ -524,6 +535,19 @@ fn full_path(dev: i32, ino: u64) -> Option<Vec<u8>> {
     let start = REF + word(REF);
     let path = buf.get(start..start + word(REF + 4))?;
     Some(CStr::from_bytes_until_nul(path).ok()?.to_bytes().to_vec())
+}
+
+/// For a name in a listing of which nothing more is said.
+fn no_entry() -> Entry {
+    Entry {
+        inode: 0,
+        generation: 0,
+        // Safe because zeroed is a value of it, and the guest ignores it.
+        attr: unsafe { std::mem::zeroed() },
+        attr_flags: 0,
+        attr_timeout: Duration::ZERO,
+        entry_timeout: Duration::ZERO,
+    }
 }
 
 fn version(st: &bindings::stat64) -> Version {
@@ -1117,6 +1141,8 @@ impl PassthroughFs {
             dev: st.st_dev,
         };
         let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
+        let known = data.as_ref().map(|d| d.inode);
+        let name_room = self.names.room(parent, name, known).map_err(linux_error)?;
 
         let inode = if let Some(data) = data {
             // Matches with the release store in `forget`.
@@ -1155,7 +1181,7 @@ impl PassthroughFs {
         if let Some(data) = self.inodes.read().unwrap().get(&inode) {
             // Not the way back up, or a folder would be known by each one in it.
             if !matches!(name.to_bytes(), b"." | b"..") {
-                self.names.found(parent, name, inode, &data.told);
+                self.names.found(parent, name, inode, &data.told, name_room);
             }
         }
 
@@ -1358,6 +1384,12 @@ impl PassthroughFs {
         Ok((answer, size != Size::Known))
     }
 
+    /// Before something is made that the guest then knows: is there room for it?
+    fn room_to_make(&self, name: &CStr) -> io::Result<()> {
+        let bytes = size_of::<InodeData>() + budget::INODE + budget::name(name.to_bytes().len());
+        self.budget.check(bytes).map_err(linux_error)
+    }
+
     fn handle_room(&self) -> io::Result<Charge> {
         let room = self.budget.take(size_of::<HandleData>() + budget::HANDLE);
         room.map_err(linux_error)
@@ -1514,7 +1546,7 @@ impl PassthroughFs {
             if old_fd >= 0 {
                 unsafe { libc::close(old_fd as RawFd) };
             }
-            // The tracked inode now owns `unlinked_fd` (closed in `forget_one`).
+            // The tracked inode now owns `unlinked_fd` (closed with it).
             Ok(true)
         } else {
             // No tracked inode for this (dev, ino): the caller keeps ownership
@@ -1856,12 +1888,6 @@ fn forget_one(
                 == refcount
             {
                 if new_count == 0 {
-                    // If we have unlinked this inode, we have opened a file descriptor to be
-                    // able to operate on it without a path. Close it now.
-                    let fd = data.unlinked_fd.load(Ordering::Acquire);
-                    if fd >= 0 {
-                        unsafe { libc::close(fd as RawFd) };
-                    }
                     // We just removed the last refcount for this inode. There's no need for an
                     // acquire fence here because we hold a write lock on the inode map and any
                     // thread that is waiting to do a forget on the same inode will have to wait
@@ -1964,6 +1990,7 @@ impl FileSystem for PassthroughFs {
     fn destroy(&self) {
         self.handles.write().unwrap().clear();
         self.inodes.write().unwrap().clear();
+        self.names.clear();
     }
 
     fn statfs(&self, _ctx: Context, inode: Inode) -> io::Result<bindings::statvfs64> {
@@ -2050,6 +2077,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        self.room_to_make(name)?;
         let c_path = self.name_to_path(parent, name)?;
 
         let (host_mode, complete) = match self.cfg.semantics {
@@ -2116,7 +2144,9 @@ impl FileSystem for PassthroughFs {
         self.do_readdir(inode, handle, size, offset, |dir_entry| {
             // The name comes without a '\0' at its end.
             let name = CString::new(dir_entry.name).map_err(|_| einval())?;
-            let entry = self.entry(ctx, inode, &name)?;
+            // Without room for it, or if it has just gone, the name alone: the guest looks
+            // it up if it needs it.
+            let entry = self.entry(ctx, inode, &name).unwrap_or_else(|_| no_entry());
 
             add_entry(dir_entry, entry)
         })
@@ -2156,6 +2186,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
+        self.room_to_make(name)?;
         let room = self.handle_room()?;
         let c_path = self.name_to_path(parent, name)?;
 
@@ -2671,6 +2702,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        self.room_to_make(name)?;
         match self.cfg.semantics {
             PermissionSemantics::LinuxComplete => {
                 self.mknod_complete(ctx, parent, name, mode, rdev, umask, extensions)
@@ -2688,6 +2720,7 @@ impl FileSystem for PassthroughFs {
         newparent: Inode,
         newname: &CStr,
     ) -> io::Result<Entry> {
+        self.room_to_make(newname)?;
         let orig_c_path = match self.inode_to_handle(inode, false)? {
             InodeHandle::Path(c_path) => c_path,
             InodeHandle::Fd(_) => return Err(ebadf()),
@@ -2720,6 +2753,7 @@ impl FileSystem for PassthroughFs {
         name: &CStr,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        self.room_to_make(name)?;
         let c_path = self.name_to_path(parent, name)?;
 
         // Safe because this doesn't modify any memory and we check the return value.

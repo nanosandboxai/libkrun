@@ -10,11 +10,11 @@ mod inode_alloc;
 #[allow(dead_code)]
 mod multikey;
 mod null_fs;
+mod place;
 mod read_only;
 mod server;
 mod stale;
 pub mod virtual_entry;
-mod place;
 mod window;
 mod worker;
 
@@ -36,6 +36,13 @@ use super::descriptor_utils;
 
 pub use self::defs::uapi::VIRTIO_ID_FS as TYPE_FS;
 pub use self::device::Fs;
+
+/// The file servers of this VM may use as much memory as it has. To be set before the
+/// devices are activated.
+pub fn set_vm_memory(bytes: u64) {
+    budget::VM.for_memory(bytes);
+}
+
 pub use self::filesystem::ExportTable;
 
 mod defs {

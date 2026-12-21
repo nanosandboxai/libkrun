@@ -1038,6 +1038,10 @@ pub fn build_microvm(
     }
 
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    if let Some(mib) = vm_resources.vm_config().mem_size_mib {
+        devices::virtio::fs::set_vm_memory((mib as u64) << 20);
+    }
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
     attach_fs_devices(
         &mut vmm,
         &vm_resources.fs,

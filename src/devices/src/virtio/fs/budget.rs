@@ -13,8 +13,13 @@ const AT_LEAST: usize = 512 << 20;
 // What an inode, one of its names and an open file cost beside their own data: in maps and
 // for the allocator. Measured with 10,000 files.
 pub(super) const INODE: usize = 236;
-pub(super) const NAME: usize = 290;
+const NAME: usize = 290;
 pub(super) const HANDLE: usize = 232;
+
+/// What a name costs, here and in `Told`.
+pub(super) fn name(len: usize) -> usize {
+    NAME + 2 * len
+}
 
 #[derive(Debug)]
 pub(super) struct Budget {
@@ -42,6 +47,12 @@ impl Budget {
 
     /// Room for something that takes `bytes`, for as long as the result lives.
     pub(super) fn take(&'static self, bytes: usize) -> io::Result<Charge> {
+        self.check(bytes)?;
+        Ok(self.count(bytes))
+    }
+
+    /// Whether `take` would find room.
+    pub(super) fn check(&self, bytes: usize) -> io::Result<()> {
         let limit = self.limit.load(Ordering::Relaxed);
         if self.used.load(Ordering::Relaxed).saturating_add(bytes) > limit {
             if !self.said.swap(true, Ordering::Relaxed) {
@@ -49,10 +60,10 @@ impl Budget {
             }
             return Err(io::Error::from_raw_os_error(libc::ENOMEM));
         }
-        Ok(self.count(bytes))
+        Ok(())
     }
 
-    /// For what is small and belongs to something that has its room.
+    /// For what takes the place of something that has its room.
     pub(super) fn count(&'static self, bytes: usize) -> Charge {
         self.used.fetch_add(bytes, Ordering::Relaxed);
         Charge {
