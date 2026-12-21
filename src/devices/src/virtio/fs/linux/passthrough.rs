@@ -714,10 +714,159 @@ impl PassthroughFs {
         }
     }
 
-    /// The descriptor of an inode still opens a file that the host removed or renamed
-    /// another one over. The guest would read the old content, and lose what it writes.
-    /// And one that it changed is opened with the size the guest remembers (`Stale`).
-    fn check_stale(&self, ctx: Context, inode: Inode) -> io::Result<()> {
+    /// Look a name up and count the reference, without the guest being told the attributes.
+    fn find(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+        let p = self
+            .inodes
+            .read()
+            .unwrap()
+            .get(&parent)
+            .cloned()
+            .ok_or_else(ebadf)?;
+
+        // Safe because this doesn't modify any memory and we check the return value.
+        let fd = unsafe {
+            libc::openat(
+                p.file.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Safe because we just opened this fd.
+        let f = unsafe { File::from_raw_fd(fd) };
+
+        let (st, mnt_id) = statx(&f)?;
+
+        let mut attr_flags: u32 = 0;
+
+        if st.st_mode & libc::S_IFMT == libc::S_IFDIR
+            && self.announce_submounts.load(Ordering::Relaxed)
+            && (st.st_dev != p.dev || mnt_id != p.mnt_id)
+        {
+            attr_flags |= fuse::ATTR_SUBMOUNT;
+        }
+
+        let altkey = InodeAltKey {
+            ino: st.st_ino,
+            dev: st.st_dev,
+            mnt_id,
+        };
+        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
+
+        let inode = if let Some(data) = data {
+            // Matches with the release store in `forget`.
+            data.refcount.fetch_add(1, Ordering::Acquire);
+            data.inode
+        } else {
+            // There is a possible race here where 2 threads end up adding the same file
+            // into the inode list.  However, since each of those will get a unique Inode
+            // value and unique file descriptors this shouldn't be that much of a problem.
+            let inode = self.inode_alloc.next();
+            self.inodes.write().unwrap().insert(
+                inode,
+                InodeAltKey {
+                    ino: st.st_ino,
+                    dev: st.st_dev,
+                    mnt_id,
+                },
+                Arc::new(InodeData {
+                    inode,
+                    file: f,
+                    dev: st.st_dev,
+                    mnt_id,
+                    refcount: AtomicU64::new(1),
+                    stale: Stale::default(),
+                }),
+            );
+
+            inode
+        };
+
+        if let Some(data) = self.inodes.read().unwrap().get(&inode) {
+            data.stale.found_by(parent, name);
+        }
+
+        debug!("lookup: {}, inode: {:?}", name.to_str().unwrap(), inode);
+
+        Ok(Entry {
+            inode,
+            generation: 0,
+            attr: st,
+            attr_flags,
+            attr_timeout: self.cfg.attr_timeout,
+            entry_timeout: self.cfg.entry_timeout,
+        })
+    }
+
+    /// The guest renamed a file or folder: it is where the guest's kernel has it.
+    fn renamed(&self, ctx: Context, old: (Inode, &CStr), new: (Inode, &CStr)) -> io::Result<()> {
+        let entry = self.find(ctx, new.0, new.1)?;
+        if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
+            data.stale.renamed_from(old.0, old.1);
+        }
+        self.forget(ctx, entry.inode, 1);
+        Ok(())
+    }
+
+    /// Whether the host moved the inode, or a folder above it, away from a name that the
+    /// guest's kernel may still follow to it: an editor renamed the file to its backup and
+    /// wrote a new one, a build replaced a folder. The guest would work on the wrong file
+    /// until the name times out.
+    fn moved(&self, inode: Inode) -> bool {
+        let mut todo = vec![inode];
+        // Names of names, but no more than a path has parts: folders do not nest in
+        // themselves, except in what the guest was told at different times.
+        for _ in 0..256 {
+            let Some(inode) = todo.pop() else {
+                return false;
+            };
+            let Some(data) = self.inodes.read().unwrap().get(&inode).cloned() else {
+                continue;
+            };
+            for (parent, name) in data.stale.names(self.cfg.entry_timeout) {
+                if !self.leads_to(parent, &name, &data) {
+                    return true;
+                }
+                todo.push(parent);
+            }
+        }
+        false
+    }
+
+    /// Not following a link. A name that cannot be examined counts as good.
+    fn leads_to(&self, parent: Inode, name: &CStr, data: &InodeData) -> bool {
+        let Some(parent) = self.inodes.read().unwrap().get(&parent).cloned() else {
+            return true;
+        };
+        let mut st = MaybeUninit::<libc::stat64>::zeroed();
+        // Safe because the kernel only writes to `st`, and we check the return value.
+        let res = unsafe {
+            libc::fstatat64(
+                parent.file.as_raw_fd(),
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if res < 0 {
+            return io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT);
+        }
+        let st = unsafe { st.assume_init() };
+        stat(&data.file).map_or(true, |now| {
+            (now.st_ino, now.st_dev) == (st.st_ino, st.st_dev)
+        })
+    }
+
+    /// Before an open, which must not truncate the wrong file: is what the guest knows
+    /// still so? The descriptor of an inode still opens a file that the host removed or
+    /// renamed another one over: the guest would read the old content, and lose what it
+    /// writes. See also `moved()` and `Stale::changed()`; the size does not matter to an
+    /// open that truncates, nor to a folder.
+    fn check_stale(&self, ctx: Context, inode: Inode, sized: bool) -> io::Result<()> {
         let data = self
             .inodes
             .read()
@@ -726,11 +875,11 @@ impl PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
         let st = stat(&data.file)?;
-        if st.st_mode & libc::S_IFMT == libc::S_IFREG
-            && data
-                .stale
-                .send_back(ctx.pid as u32, st.st_nlink == 0, version(&st))
-        {
+        let file = st.st_mode & libc::S_IFMT == libc::S_IFREG;
+        let stale = (file && st.st_nlink == 0)
+            || (file && sized && data.stale.changed(version(&st)))
+            || self.moved(inode);
+        if data.stale.send_back(ctx.pid as u32, stale) {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
         Ok(())
@@ -752,7 +901,7 @@ impl PassthroughFs {
             flags &= !(libc::O_NOATIME as u32);
         }
 
-        self.check_stale(ctx, inode)?;
+        self.check_stale(ctx, inode, flags as i32 & libc::O_TRUNC == 0)?;
 
         let (file, append_only) = {
             let _killpriv_guard = if kill_priv {
@@ -1014,91 +1163,24 @@ impl FileSystem for PassthroughFs {
         }
     }
 
-    fn lookup(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
-        let p = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&parent)
-            .cloned()
-            .ok_or_else(ebadf)?;
-
-        // Safe because this doesn't modify any memory and we check the return value.
-        let fd = unsafe {
-            libc::openat(
-                p.file.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
+    fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+        let entry = match self.find(ctx, parent, name) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) && self.moved(parent) => {
+                // Not in the folder that the guest knows, which is no longer the one of
+                // that name.
+                let data = self.inodes.read().unwrap().get(&parent).cloned();
+                let back = data.is_some_and(|d| d.stale.send_back(ctx.pid as u32, true));
+                return Err(match back {
+                    true => io::Error::from_raw_os_error(libc::ESTALE),
+                    false => e,
+                });
+            }
+            r => r?,
         };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+        if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
+            data.stale.told(version(&entry.attr));
         }
-
-        // Safe because we just opened this fd.
-        let f = unsafe { File::from_raw_fd(fd) };
-
-        let (st, mnt_id) = statx(&f)?;
-
-        let mut attr_flags: u32 = 0;
-
-        if st.st_mode & libc::S_IFMT == libc::S_IFDIR
-            && self.announce_submounts.load(Ordering::Relaxed)
-            && (st.st_dev != p.dev || mnt_id != p.mnt_id)
-        {
-            attr_flags |= fuse::ATTR_SUBMOUNT;
-        }
-
-        let altkey = InodeAltKey {
-            ino: st.st_ino,
-            dev: st.st_dev,
-            mnt_id,
-        };
-        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
-
-        let inode = if let Some(data) = data {
-            // Matches with the release store in `forget`.
-            data.refcount.fetch_add(1, Ordering::Acquire);
-            data.inode
-        } else {
-            // There is a possible race here where 2 threads end up adding the same file
-            // into the inode list.  However, since each of those will get a unique Inode
-            // value and unique file descriptors this shouldn't be that much of a problem.
-            let inode = self.inode_alloc.next();
-            self.inodes.write().unwrap().insert(
-                inode,
-                InodeAltKey {
-                    ino: st.st_ino,
-                    dev: st.st_dev,
-                    mnt_id,
-                },
-                Arc::new(InodeData {
-                    inode,
-                    file: f,
-                    dev: st.st_dev,
-                    mnt_id,
-                    refcount: AtomicU64::new(1),
-                    stale: Stale::default(),
-                }),
-            );
-
-            inode
-        };
-
-        if let Some(data) = self.inodes.read().unwrap().get(&inode) {
-            data.stale.told(version(&st));
-        }
-
-        debug!("lookup: {}, inode: {:?}", name.to_str().unwrap(), inode);
-
-        Ok(Entry {
-            inode,
-            generation: 0,
-            attr: st,
-            attr_flags,
-            attr_timeout: self.cfg.attr_timeout,
-            entry_timeout: self.cfg.entry_timeout,
-        })
+        Ok(entry)
     }
 
     fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
@@ -1525,7 +1607,7 @@ impl FileSystem for PassthroughFs {
 
     fn rename(
         &self,
-        _ctx: Context,
+        ctx: Context,
         olddir: Inode,
         oldname: &CStr,
         newdir: Inode,
@@ -1561,6 +1643,11 @@ impl FileSystem for PassthroughFs {
             )
         };
         if res == 0 {
+            // It happened; what follows is only what we know of the names.
+            let _ = self.renamed(ctx, (olddir, oldname), (newdir, newname));
+            if flags & libc::RENAME_EXCHANGE != 0 {
+                let _ = self.renamed(ctx, (newdir, newname), (olddir, oldname));
+            }
             Ok(())
         } else {
             Err(io::Error::last_os_error())
@@ -2464,8 +2551,10 @@ mod tests {
         std::fs::hard_link(s.dir.join("f"), s.dir.join("g")).unwrap();
         let inode = s.lookup("f");
         std::fs::remove_file(s.dir.join("f")).unwrap();
-        assert_eq!(s.read(inode).unwrap(), "text");
+        // Which name the guest opens is not known, so it is sent back; it finds the file.
+        assert!(is_stale(s.read(inode)));
         assert_eq!(s.lookup("g"), inode);
+        assert_eq!(s.read(inode).unwrap(), "text");
     }
 
     #[test]
@@ -2487,5 +2576,77 @@ mod tests {
         std::fs::write(&f, "once more").unwrap();
         assert!(is_stale(s.read(inode)));
         assert_eq!(s.read(inode).unwrap(), "once more");
+    }
+
+    #[test]
+    fn a_file_the_host_kept_as_a_backup_is_not_the_one_of_that_name() {
+        let s = Share::new("backup");
+        let (f, b) = (s.dir.join("f"), s.dir.join("f~"));
+        std::fs::write(&f, "old").unwrap();
+        let old = s.lookup("f");
+        std::fs::rename(&f, &b).unwrap();
+        // The new one is not there yet, or it is.
+        assert!(is_stale(s.read(old)));
+        std::fs::write(&f, "new").unwrap();
+        assert_ne!(s.lookup("f"), old);
+        // A process that comes back to the same file means it; the next open is checked.
+        assert_eq!(s.read(old).unwrap(), "old");
+        assert!(is_stale(s.read(old)));
+        assert_eq!(s.read(old).unwrap(), "old");
+        // By its new name it is good, once the old one has timed out.
+        assert_eq!(s.lookup("f~"), old);
+        s.fs.inodes
+            .read()
+            .unwrap()
+            .get(&old)
+            .unwrap()
+            .stale
+            .renamed_from(1, c"f");
+        assert_eq!(s.read(old).unwrap(), "old");
+    }
+
+    #[test]
+    fn a_folder_the_host_replaced_is_not_the_one_of_that_name() {
+        let s = Share::new("folder");
+        let (d, b) = (s.dir.join("d"), s.dir.join("b"));
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("f"), "old").unwrap();
+        let dir = s.lookup("d");
+        let f = s.fs.lookup(ctx(), dir, c"f").unwrap().inode;
+        assert_eq!(s.read(f).unwrap(), "old");
+        std::fs::rename(&d, &b).unwrap();
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("f"), "new").unwrap();
+        assert!(is_stale(s.read(f)));
+        let r = s.fs.opendir(ctx(), dir, libc::O_RDONLY as u32);
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::ESTALE));
+        // What is only in the new one: once ESTALE, then the plain answer for a process
+        // that works in the old one.
+        for want in [libc::ESTALE, libc::ENOENT] {
+            // `opendir` above sent this process back too.
+            let pid = Context { pid: 7, ..ctx() };
+            let e = s.fs.lookup(pid, dir, c"x").err().unwrap();
+            assert_eq!(e.raw_os_error(), Some(want));
+        }
+    }
+
+    #[test]
+    fn a_file_the_guest_renamed_is_good() {
+        let s = Share::new("own-rename");
+        std::fs::write(s.dir.join("f"), "one").unwrap();
+        std::fs::write(s.dir.join("g"), "two").unwrap();
+        let (f, g) = (s.lookup("f"), s.lookup("g"));
+        let root = fuse::ROOT_ID;
+        s.fs.rename(ctx(), root, c"f", root, c"h", 0).unwrap();
+        assert_eq!(s.read(f).unwrap(), "one");
+        let exchange = libc::RENAME_EXCHANGE;
+        s.fs.rename(ctx(), root, c"h", root, c"g", exchange)
+            .unwrap();
+        assert_eq!(s.read(f).unwrap(), "one");
+        assert_eq!(s.read(g).unwrap(), "two");
+        // The rename tells the guest nothing about the size.
+        std::fs::write(s.dir.join("g"), "one and more").unwrap();
+        s.fs.rename(ctx(), root, c"g", root, c"f", 0).unwrap();
+        assert!(is_stale(s.read(f)));
     }
 }
