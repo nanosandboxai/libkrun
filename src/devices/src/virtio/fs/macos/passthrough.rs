@@ -55,6 +55,9 @@ struct InodeData {
     inode: Inode,
     ino: u64,
     dev: i32,
+    /// The file type (`S_IFMT`) on the host, not the one the guest sees, which comes from
+    /// an xattr. An inode keeps it.
+    kind: libc::mode_t,
     refcount: AtomicU64,
     unlinked_fd: AtomicI64,
     /// The handles the guest has open.
@@ -231,16 +234,8 @@ fn get_xattr_fstat(
     get_xattr_common(&buf)
 }
 
-fn get_xattr_lstat(
-    path: &CString,
-    st: bindings::stat64,
-) -> io::Result<(Option<u32>, Option<u32>, Option<u32>)> {
+fn get_xattr_lstat(path: &CString) -> io::Result<(Option<u32>, Option<u32>, Option<u32>)> {
     let mut buf: Vec<u8> = vec![0; 32];
-    let options = if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
-        libc::XATTR_NOFOLLOW
-    } else {
-        0
-    };
     let res = unsafe {
         libc::getxattr(
             path.as_ptr(),
@@ -248,7 +243,7 @@ fn get_xattr_lstat(
             buf.as_mut_ptr() as *mut libc::c_void,
             buf.len(),
             0,
-            options,
+            libc::XATTR_NOFOLLOW,
         )
     };
     if res < 0 {
@@ -294,7 +289,7 @@ fn set_xattr_stat(
     } else {
         let (orig_uid, orig_gid, orig_mode) = match file {
             InodeHandle::Fd(fd) => get_xattr_fstat(*fd, st)?,
-            InodeHandle::Path(ref c_path) => get_xattr_lstat(c_path, st)?,
+            InodeHandle::Path(ref c_path) => get_xattr_lstat(c_path)?,
         };
 
         let (uid, gid) = match owner {
@@ -335,7 +330,7 @@ fn set_xattr_stat(
                 buf.as_ptr() as *mut libc::c_void,
                 buf.len() as libc::size_t,
                 0,
-                options,
+                libc::XATTR_NOFOLLOW,
             )
         },
         InodeHandle::Fd(fd) => unsafe {
@@ -357,6 +352,19 @@ fn set_xattr_stat(
     }
 }
 
+/// `chmod` that changes a symlink itself, not where it leads.
+///
+/// # Safety
+/// As `libc::fchmodat`; the path is a valid C string.
+unsafe fn lchmod(path: &CStr, mode: libc::mode_t) -> libc::c_int {
+    libc::fchmodat(
+        libc::AT_FDCWD,
+        path.as_ptr(),
+        mode,
+        libc::AT_SYMLINK_NOFOLLOW,
+    )
+}
+
 fn set_host_stat(
     file: &InodeHandle,
     _owner: Option<(u32, u32)>,
@@ -367,7 +375,7 @@ fn set_host_stat(
 
     if let Some(mode) = mode {
         let res = match file {
-            InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), mode as u16) },
+            InodeHandle::Path(path) => unsafe { lchmod(path, mode as u16) },
             InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, mode as u16) },
         };
 
@@ -485,7 +493,7 @@ fn lstat(
         if !host {
             match semantics {
                 PermissionSemantics::LinuxComplete => {
-                    let (uid, gid, mode) = get_xattr_lstat(c_path, st)?;
+                    let (uid, gid, mode) = get_xattr_lstat(c_path)?;
                     stat_xattr_common(&mut st, uid, gid, mode)
                 }
                 PermissionSemantics::LinuxSimplified => {
@@ -823,6 +831,11 @@ impl PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
+        // Not a symlink: the guest's kernel follows links itself.
+        if data.kind != libc::S_IFDIR {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ENOTDIR)));
+        }
+
         // As the bytes they are: two names that are not UTF-8 are not the same.
         let mut path = format!("/.vol/{}/{}/", data.dev, data.ino).into_bytes();
         path.extend_from_slice(name.to_bytes());
@@ -851,12 +864,21 @@ impl PassthroughFs {
             flags &= !libc::O_APPEND;
         }
 
+        // The guest's kernel handles links, FIFOs and sockets itself. Opening a FIFO here
+        // would hold up the whole share.
+        let kind = self.inodes.read().unwrap().get(&inode).map(|d| d.kind);
+        match kind.ok_or_else(ebadf)? {
+            libc::S_IFREG | libc::S_IFDIR => {}
+            libc::S_IFLNK => return Err(linux_error(io::Error::from_raw_os_error(libc::ELOOP))),
+            _ => return Err(linux_error(io::Error::from_raw_os_error(libc::ENXIO))),
+        }
+
         let ihandle = self.inode_to_handle(inode, true)?;
         let fd = match ihandle {
             InodeHandle::Path(c_path) => unsafe {
                 libc::open(
                     c_path.as_ptr(),
-                    (flags | libc::O_CLOEXEC) & (!libc::O_NOFOLLOW) & (!libc::O_EXLOCK),
+                    (flags | libc::O_CLOEXEC | libc::O_NOFOLLOW) & !libc::O_EXLOCK,
                 )
             },
             // Check if we have recently unlinked the inode and kept open a file descriptor to it.
@@ -993,6 +1015,7 @@ impl PassthroughFs {
             // There is a possible race here where 2 threads end up adding the same file
             // into the inode list.  However, since each of those will get a unique Inode
             // value and unique file descriptors this shouldn't be that much of a problem.
+            let kind = lstat(&ctx, self.cfg.semantics, &c_path, true)?.st_mode & libc::S_IFMT;
             let inode = self.inode_alloc.next();
             self.inodes.write().unwrap().insert(
                 inode,
@@ -1004,6 +1027,7 @@ impl PassthroughFs {
                     inode,
                     ino: st.st_ino,
                     dev: st.st_dev,
+                    kind,
                     refcount: AtomicU64::new(1),
                     unlinked_fd: AtomicI64::new(-1),
                     open: Mutex::default(),
@@ -1336,8 +1360,9 @@ impl PassthroughFs {
     }
 
     fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<RawFd> {
-        let fd =
-            unsafe { libc::openat(parent_fd, name.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        // O_NONBLOCK: a FIFO would wait for its other end.
+        let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1565,7 +1590,7 @@ fn do_set_secctx(file: &InodeHandle, secctx: &SecContext, options: i32) -> io::R
                 secctx.secctx.as_ptr() as *const libc::c_void,
                 secctx.secctx.len(),
                 0,
-                options,
+                libc::XATTR_NOFOLLOW,
             )
         },
         InodeHandle::Fd(fd) => unsafe {
@@ -1614,7 +1639,7 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
 
     let tmp_mode = st.st_mode | libc::S_IWUSR;
     let ret = match file {
-        InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), tmp_mode) },
+        InodeHandle::Path(path) => unsafe { lchmod(path, tmp_mode) },
         InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, tmp_mode) },
     };
     if ret < 0 {
@@ -1626,7 +1651,7 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
     let secctx_ret = do_set_secctx(file, &secctx, options);
 
     let ret = match file {
-        InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), st.st_mode) },
+        InodeHandle::Path(path) => unsafe { lchmod(path, st.st_mode) },
         InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, st.st_mode) },
     };
     if ret < 0 {
@@ -1646,7 +1671,11 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
 fn remove_security_capability(file: &InodeHandle) {
     let ret = match file {
         InodeHandle::Path(path) => unsafe {
-            libc::removexattr(path.as_ptr(), SECURITY_CAPABILITY.as_ptr() as *const i8, 0)
+            libc::removexattr(
+                path.as_ptr(),
+                SECURITY_CAPABILITY.as_ptr() as *const i8,
+                libc::XATTR_NOFOLLOW,
+            )
         },
         InodeHandle::Fd(fd) => unsafe {
             libc::fremovexattr(*fd, SECURITY_CAPABILITY.as_ptr() as *const i8, 0)
@@ -1781,6 +1810,7 @@ impl FileSystem for PassthroughFs {
                 inode: fuse::ROOT_ID,
                 ino: st.st_ino,
                 dev: st.st_dev,
+                kind: libc::S_IFDIR,
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
                 open: Mutex::default(),
@@ -2534,7 +2564,16 @@ impl FileSystem for PassthroughFs {
         let link_c_path = self.name_to_path(newparent, newname)?;
 
         // Safe because this doesn't modify any memory and we check the return value.
-        let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
+        // Another name for a symlink itself, as on Linux.
+        let res = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                orig_c_path.as_ptr(),
+                libc::AT_FDCWD,
+                link_c_path.as_ptr(),
+                0,
+            )
+        };
         if res == 0 {
             self.entry(ctx, newparent, newname)
         } else {
@@ -2768,7 +2807,7 @@ impl FileSystem for PassthroughFs {
                     value.as_ptr() as *const libc::c_void,
                     value.len(),
                     0,
-                    mflags as libc::c_int,
+                    mflags as libc::c_int | libc::XATTR_NOFOLLOW,
                 )
             },
             InodeHandle::Fd(fd) => unsafe {
@@ -2823,7 +2862,7 @@ impl FileSystem for PassthroughFs {
                         std::ptr::null_mut(),
                         size as libc::size_t,
                         0,
-                        0,
+                        libc::XATTR_NOFOLLOW,
                     )
                 } else {
                     libc::getxattr(
@@ -2832,7 +2871,7 @@ impl FileSystem for PassthroughFs {
                         buf.as_mut_ptr() as *mut libc::c_void,
                         size as libc::size_t,
                         0,
-                        0,
+                        libc::XATTR_NOFOLLOW,
                     )
                 }
             },
@@ -2884,7 +2923,7 @@ impl FileSystem for PassthroughFs {
                     c_path.as_ptr(),
                     buf.as_mut_ptr() as *mut libc::c_char,
                     512,
-                    0,
+                    libc::XATTR_NOFOLLOW,
                 )
             },
             InodeHandle::Fd(fd) => unsafe {
@@ -2953,7 +2992,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = match self.inode_to_handle(inode, true)? {
             InodeHandle::Path(c_path) => unsafe {
-                libc::removexattr(c_path.as_ptr(), name.as_ptr(), 0)
+                libc::removexattr(c_path.as_ptr(), name.as_ptr(), libc::XATTR_NOFOLLOW)
             },
             InodeHandle::Fd(fd) => unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) },
         };

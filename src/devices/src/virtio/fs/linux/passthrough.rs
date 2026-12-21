@@ -48,6 +48,8 @@ struct InodeData {
     inode: Inode,
     // Most of these aren't actually files but ¯\_(ツ)_/¯.
     file: File,
+    // The file type (`S_IFMT`) on the host. An inode keeps it.
+    kind: libc::mode_t,
     dev: u64,
     mnt_id: u64,
     refcount: AtomicU64,
@@ -574,6 +576,13 @@ impl PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
+        // The guest's kernel handles FIFOs, sockets and devices itself. Opening a FIFO here
+        // would hold up the whole share. A symlink fails with ELOOP by itself, which callers
+        // count on.
+        if !matches!(data.kind, libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK) {
+            return Err(io::Error::from_raw_os_error(libc::ENXIO));
+        }
+
         let pathname = CString::new(format!("{}", data.file.as_raw_fd()))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -797,6 +806,7 @@ impl PassthroughFs {
                 Arc::new(InodeData {
                     inode,
                     file: f,
+                    kind: st.st_mode & libc::S_IFMT,
                     dev: st.st_dev,
                     mnt_id,
                     refcount: AtomicU64::new(1),
@@ -1227,6 +1237,7 @@ impl FileSystem for PassthroughFs {
             Arc::new(InodeData {
                 inode: fuse::ROOT_ID,
                 file: f,
+                kind: st.st_mode & libc::S_IFMT,
                 dev: st.st_dev,
                 mnt_id,
                 refcount: AtomicU64::new(2),
@@ -1781,6 +1792,13 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<Entry> {
         if extensions.secctx.is_some() {
             unimplemented!("SECURITY_CTX is not supported and should not be used by the guest");
+        }
+
+        // The guest makes no device nodes on the host. The one numbered 0 is none; overlayfs
+        // marks removed files with it.
+        let kind = mode & libc::S_IFMT as u32;
+        if (kind == libc::S_IFBLK as u32 || kind == libc::S_IFCHR as u32) && rdev != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
         }
 
         let (_uid, _gid) = self.set_creds(ctx.uid, ctx.gid)?;
