@@ -23,6 +23,7 @@ use std::time::Duration;
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
 
+use super::audit::{FsAudit, Op};
 use super::filesystem::{
     Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, ListxattrReply,
     OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
@@ -54,6 +55,27 @@ pub struct AugmentFs<T> {
     /// Maps virtual inode number → (mode, inode data). One-shot entries are
     /// removed from this map on release.
     inodes: RwLock<HashMap<Inode, VirtualEntry>>,
+    /// File activity records (nanosandbox activity monitoring), when the
+    /// VMM was given an audit socket.
+    audit: Option<FsAudit>,
+}
+
+/// An operation's outcome without its value, for the audit record.
+fn outcome<T>(r: &io::Result<T>) -> io::Result<()> {
+    match r {
+        Ok(_) => Ok(()),
+        Err(e) => Err(io::Error::from_raw_os_error(
+            e.raw_os_error().unwrap_or(libc::EIO),
+        )),
+    }
+}
+
+impl<T> AugmentFs<T> {
+    /// Record file activity for this share (see `super::audit`).
+    pub fn with_audit(mut self, audit: Option<FsAudit>) -> Self {
+        self.audit = audit;
+        self
+    }
 }
 
 impl<T: FileSystem<Inode = Inode, Handle = Handle>> AugmentFs<T> {
@@ -78,6 +100,7 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> AugmentFs<T> {
             inner,
             name_to_inode: RwLock::new(name_to_inode),
             inodes: RwLock::new(inodes),
+            audit: None,
         }
     }
 
@@ -175,7 +198,11 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
                 });
             }
         }
-        self.inner.lookup(ctx, parent, name)
+        let r = self.inner.lookup(ctx, parent, name);
+        if let (Some(a), Ok(e)) = (&self.audit, &r) {
+            a.learn(parent, name.to_bytes(), e.inode);
+        }
+        r
     }
 
     fn forget(&self, ctx: Context, inode: Inode, count: u64) {
@@ -215,7 +242,19 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         if self.is_virtual(inode) {
             return Err(linux_errno::eperm());
         }
-        self.inner.setattr(ctx, inode, attr, handle, valid)
+        let r = self.inner.setattr(ctx, inode, attr, handle, valid);
+        if let Some(a) = &self.audit {
+            a.record(
+                Op::Setattr,
+                &ctx,
+                &a.path(inode),
+                b"",
+                valid.bits(),
+                &outcome(&r),
+                0,
+            );
+        }
+        r
     }
 
     fn readlink(&self, ctx: Context, inode: Inode) -> io::Result<Vec<u8>> {
@@ -233,7 +272,23 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         name: &CStr,
         extensions: Extensions,
     ) -> io::Result<Entry> {
-        self.inner.symlink(ctx, linkname, parent, name, extensions)
+        let r = self.inner.symlink(ctx, linkname, parent, name, extensions);
+        if let Some(a) = &self.audit {
+            if let Ok(e) = &r {
+                a.learn(parent, name.to_bytes(), e.inode);
+            }
+            let path = a.child_path(parent, name);
+            a.record(
+                Op::Symlink,
+                &ctx,
+                &path,
+                linkname.to_bytes(),
+                0,
+                &outcome(&r),
+                0,
+            );
+        }
+        r
     }
 
     fn mknod(
@@ -246,8 +301,24 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
-        self.inner
-            .mknod(ctx, inode, name, mode, rdev, umask, extensions)
+        let r = self
+            .inner
+            .mknod(ctx, inode, name, mode, rdev, umask, extensions);
+        if let Some(a) = &self.audit {
+            if let Ok(e) = &r {
+                a.learn(inode, name.to_bytes(), e.inode);
+            }
+            a.record(
+                Op::Mknod,
+                &ctx,
+                &a.child_path(inode, name),
+                b"",
+                mode,
+                &outcome(&r),
+                0,
+            );
+        }
+        r
     }
 
     fn mkdir(
@@ -263,15 +334,44 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         if self.name_to_inode.read().unwrap().contains_key(&key) {
             return Err(linux_errno::eexist());
         }
-        self.inner.mkdir(ctx, parent, name, mode, umask, extensions)
+        let r = self.inner.mkdir(ctx, parent, name, mode, umask, extensions);
+        if let Some(a) = &self.audit {
+            if let Ok(e) = &r {
+                a.learn(parent, name.to_bytes(), e.inode);
+            }
+            a.record(
+                Op::Mkdir,
+                &ctx,
+                &a.child_path(parent, name),
+                b"",
+                mode,
+                &outcome(&r),
+                0,
+            );
+        }
+        r
     }
 
     fn unlink(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
-        self.inner.unlink(ctx, parent, name)
+        let r = self.inner.unlink(ctx, parent, name);
+        if let Some(a) = &self.audit {
+            a.record(Op::Unlink, &ctx, &a.child_path(parent, name), b"", 0, &r, 0);
+            if r.is_ok() {
+                a.removed(parent, name);
+            }
+        }
+        r
     }
 
     fn rmdir(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
-        self.inner.rmdir(ctx, parent, name)
+        let r = self.inner.rmdir(ctx, parent, name);
+        if let Some(a) = &self.audit {
+            a.record(Op::Rmdir, &ctx, &a.child_path(parent, name), b"", 0, &r, 0);
+            if r.is_ok() {
+                a.removed(parent, name);
+            }
+        }
+        r
     }
 
     fn rename(
@@ -283,8 +383,17 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         newname: &CStr,
         flags: u32,
     ) -> io::Result<()> {
-        self.inner
-            .rename(ctx, olddir, oldname, newdir, newname, flags)
+        let r = self
+            .inner
+            .rename(ctx, olddir, oldname, newdir, newname, flags);
+        if let Some(a) = &self.audit {
+            let (from, to) = (a.child_path(olddir, oldname), a.child_path(newdir, newname));
+            a.record(Op::Rename, &ctx, &from, &to, flags, &r, 0);
+            if r.is_ok() {
+                a.renamed(olddir, oldname, newdir, newname);
+            }
+        }
+        r
     }
 
     fn link(
@@ -297,7 +406,23 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         if self.is_virtual(inode) {
             return Err(linux_errno::eperm());
         }
-        self.inner.link(ctx, inode, newparent, newname)
+        let r = self.inner.link(ctx, inode, newparent, newname);
+        if let Some(a) = &self.audit {
+            if let Ok(e) = &r {
+                a.learn(newparent, newname.to_bytes(), e.inode);
+            }
+            let target = a.path(inode);
+            a.record(
+                Op::Link,
+                &ctx,
+                &a.child_path(newparent, newname),
+                &target,
+                0,
+                &outcome(&r),
+                0,
+            );
+        }
+        r
     }
 
     fn open(
@@ -319,7 +444,11 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
                 return Ok((Some(VIRTUAL_HANDLE), OpenOptions::empty()));
             }
         }
-        self.inner.open(ctx, inode, kill_priv, flags)
+        let r = self.inner.open(ctx, inode, kill_priv, flags);
+        if let Some(a) = &self.audit {
+            a.record(Op::Open, &ctx, &a.path(inode), b"", flags, &outcome(&r), 0);
+        }
+        r
     }
 
     fn create(
@@ -333,8 +462,24 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
-        self.inner
-            .create(ctx, parent, name, mode, kill_priv, flags, umask, extensions)
+        let r = self
+            .inner
+            .create(ctx, parent, name, mode, kill_priv, flags, umask, extensions);
+        if let Some(a) = &self.audit {
+            if let Ok((e, _, _)) = &r {
+                a.learn(parent, name.to_bytes(), e.inode);
+            }
+            a.record(
+                Op::Create,
+                &ctx,
+                &a.child_path(parent, name),
+                b"",
+                flags,
+                &outcome(&r),
+                0,
+            );
+        }
+        r
     }
 
     fn read<W: io::Write + ZeroCopyWriter>(
@@ -381,7 +526,7 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         if self.is_virtual(inode) {
             return Err(linux_errno::eperm());
         }
-        self.inner.write(
+        let res = self.inner.write(
             ctx,
             inode,
             handle,
@@ -392,7 +537,11 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
             delayed_write,
             kill_priv,
             flags,
-        )
+        );
+        if let (Some(a), Ok(n)) = (&self.audit, &res) {
+            a.wrote(handle, *n);
+        }
+        res
     }
 
     fn flush(&self, ctx: Context, inode: Inode, handle: Handle, lock_owner: u64) -> io::Result<()> {
@@ -444,8 +593,14 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
                 return Ok(());
             }
         }
-        self.inner
-            .release(ctx, inode, flags, handle, flush, flock_release, lock_owner)
+        let r = self
+            .inner
+            .release(ctx, inode, flags, handle, flush, flock_release, lock_owner);
+        if let Some(a) = &self.audit {
+            let written = a.take_written(handle);
+            a.record(Op::Release, &ctx, &a.path(inode), b"", flags, &r, written);
+        }
+        r
     }
 
     fn statfs(&self, ctx: Context, inode: Inode) -> io::Result<bindings::statvfs64> {
@@ -533,8 +688,21 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
     where
         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
     {
-        self.inner
-            .readdirplus(ctx, inode, handle, size, offset, add_entry)
+        match &self.audit {
+            // Entries handed out here are never looked up again by the guest:
+            // learn their names so later records have paths.
+            Some(a) => {
+                let mut add_entry = add_entry;
+                self.inner
+                    .readdirplus(ctx, inode, handle, size, offset, |de, e| {
+                        a.learn(inode, de.name, e.inode);
+                        add_entry(de, e)
+                    })
+            }
+            None => self
+                .inner
+                .readdirplus(ctx, inode, handle, size, offset, add_entry),
+        }
     }
 
     fn fsyncdir(

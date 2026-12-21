@@ -99,6 +99,7 @@ impl FsWorker {
         passthrough_cfg: Option<passthrough::Config>,
         read_only: bool,
         virtual_entries: Vec<VirtualDirEntry>,
+        audit: Option<super::audit::FsAudit>,
         stop_fd: EventFd,
         exit_code: Arc<AtomicI32>,
         #[cfg(target_os = "macos")] map_sender: Option<Sender<WorkerMessage>>,
@@ -107,19 +108,15 @@ impl FsWorker {
         let server = match passthrough_cfg {
             Some(cfg) if read_only => {
                 let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
-                FsServer::ReadOnly(Server::new(AugmentFs::new(
-                    inner,
-                    &inode_alloc,
-                    virtual_entries,
-                )))
+                FsServer::ReadOnly(Server::new(
+                    AugmentFs::new(inner, &inode_alloc, virtual_entries).with_audit(audit),
+                ))
             }
             Some(cfg) => {
                 let inner = PassthroughFs::new(cfg, inode_alloc.clone())?;
-                FsServer::ReadWrite(Server::new(AugmentFs::new(
-                    inner,
-                    &inode_alloc,
-                    virtual_entries,
-                )))
+                FsServer::ReadWrite(Server::new(
+                    AugmentFs::new(inner, &inode_alloc, virtual_entries).with_audit(audit),
+                ))
             }
             None => FsServer::Null(Server::new(AugmentFs::new(
                 NullFs,

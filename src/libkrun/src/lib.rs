@@ -1128,6 +1128,21 @@ pub unsafe extern "C" fn krun_add_net_unixgram(
     KRUN_SUCCESS
 }
 
+/// Sends file activity records (see `virtio::fs::audit`) for every virtiofs
+/// share to the datagram socket `fd`. libkrun takes ownership. Set before
+/// the VM starts.
+#[no_mangle]
+pub extern "C" fn krun_set_fs_audit_fd(ctx_id: u32, fd: c_int) -> i32 {
+    if fd < 0 {
+        return -libc::EINVAL;
+    }
+    if !CTX_MAP.lock().unwrap().contains_key(&ctx_id) {
+        return -libc::ENOENT;
+    }
+    devices::virtio::fs::audit::set_fd(fd);
+    KRUN_SUCCESS
+}
+
 /// Copies network metadata (see `virtio::net::audit`) to the datagram socket `fd`.
 /// libkrun takes ownership. Applies to the first network device that starts.
 #[no_mangle]

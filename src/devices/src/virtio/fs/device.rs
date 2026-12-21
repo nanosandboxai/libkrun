@@ -53,6 +53,8 @@ pub struct Fs {
     passthrough_cfg: Option<passthrough::Config>,
     read_only: bool,
     virtual_entries: Vec<VirtualDirEntry>,
+    /// The share's tag, for file activity records.
+    audit_tag: String,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
     exit_code: Arc<AtomicI32>,
@@ -71,6 +73,7 @@ impl Fs {
     ) -> super::Result<Fs> {
         let avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
 
+        let audit_tag = fs_id.clone();
         let tag = fs_id.into_bytes();
         let mut config = VirtioFsConfig::default();
         config.tag[..tag.len()].copy_from_slice(tag.as_slice());
@@ -103,6 +106,7 @@ impl Fs {
             passthrough_cfg: fs_cfg,
             read_only,
             virtual_entries,
+            audit_tag,
             worker_thread: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
             exit_code,
@@ -216,6 +220,7 @@ impl VirtioDevice for Fs {
             self.passthrough_cfg.clone(),
             self.read_only,
             virtual_entries,
+            super::audit::FsAudit::for_share(&self.audit_tag),
             self.worker_stopfd.try_clone().unwrap(),
             self.exit_code.clone(),
             #[cfg(target_os = "macos")]

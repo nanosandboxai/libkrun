@@ -1360,6 +1360,19 @@ int32_t krun_add_console_port_inout(uint32_t ctx_id,
  */
 int32_t krun_set_root_disk_remount(uint32_t ctx_id, const char *device, const char *fstype, const char *options);
 
+/*
+ * Sends one datagram per file operation on every virtiofs share (open,
+ * create, mkdir, mknod, unlink, rmdir, rename, symlink, link, setattr,
+ * release) to "fd", a datagram socket (nanosandbox activity monitoring).
+ * Sends never block the guest: records that do not fit are counted and the
+ * count travels in the next record. libkrun takes ownership of "fd". See
+ * src/devices/src/virtio/fs/audit.rs for the record format.
+ *
+ * Returns:
+ *  Zero on success or a negative error number on failure.
+ */
+int32_t krun_set_fs_audit_fd(uint32_t ctx_id, int fd);
+
 /**
  * Starts and enters the microVM with the configured parameters. The VMM will attempt to take over
  * stdin/stdout to manage them on behalf of the process running inside the isolated environment,
