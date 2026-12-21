@@ -617,8 +617,9 @@ pub unsafe extern "C" fn krun_set_root(ctx_id: u32, c_root_path: *const c_char) 
                 fs_id,
                 shared_dir: Some(shared_dir),
                 semantics: PermissionSemantics::LinuxComplete,
-                // Default to a conservative 512 MB window.
-                shm_size: Some(1 << 29),
+                // No DAX window: the server marks no file for DAX (`HAS_INODE_DAX`), so the
+                // guest never uses one.
+                shm_size: None,
                 read_only: false,
                 virtual_entries: {
                     #[allow(unused_mut)]
@@ -2456,8 +2457,9 @@ pub unsafe extern "C" fn krun_set_root_disk_remount(
                 fs_id: "/dev/root".into(),
                 shared_dir: None,
                 semantics: PermissionSemantics::LinuxComplete,
-                // Default to a conservative 512 MB window.
-                shm_size: Some(1 << 29),
+                // No DAX window: the server marks no file for DAX (`HAS_INODE_DAX`), so the
+                // guest never uses one.
+                shm_size: None,
                 read_only: false,
                 virtual_entries,
             });

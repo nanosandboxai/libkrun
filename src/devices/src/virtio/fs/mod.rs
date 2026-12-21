@@ -13,6 +13,7 @@ mod read_only;
 mod server;
 mod stale;
 pub mod virtual_entry;
+mod window;
 mod worker;
 
 #[cfg(target_os = "linux")]

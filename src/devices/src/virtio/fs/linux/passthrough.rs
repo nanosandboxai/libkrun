@@ -28,6 +28,7 @@ use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
 use super::super::stale::{Answer, Kind, Names, Request, SentBack, Size, Told, Version};
+use super::super::window;
 
 const CURRENT_DIR_CSTR: &[u8] = b".\0";
 const PARENT_DIR_CSTR: &[u8] = b"..\0";
@@ -2376,11 +2377,7 @@ impl FileSystem for PassthroughFs {
             libc::PROT_READ
         };
 
-        if (moffset + len) > shm_size {
-            return Err(einval());
-        }
-
-        let addr = host_shm_base + moffset;
+        let addr = host_shm_base + window::range(moffset, len, shm_size, window::page_size())?;
 
         debug!("setupmapping: ino {inode:?} addr={addr:x} len={len}");
 
@@ -2412,10 +2409,8 @@ impl FileSystem for PassthroughFs {
         shm_size: u64,
     ) -> io::Result<()> {
         for req in requests {
-            let addr = host_shm_base + req.moffset;
-            if (req.moffset + req.len) > shm_size {
-                return Err(einval());
-            }
+            let page = window::page_size();
+            let addr = host_shm_base + window::range(req.moffset, req.len, shm_size, page)?;
             debug!("removemapping: addr={:x} len={:?}", addr, req.len);
             let ret = unsafe {
                 libc::mmap(

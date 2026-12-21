@@ -34,6 +34,7 @@ use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
 use super::super::stale::{Answer, Kind, Names, Request, SentBack, Size, Told, Version};
+use super::super::window;
 
 const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
 const SECURITY_CAPABILITY: &[u8] = b"security.capability\0";
@@ -680,7 +681,7 @@ pub struct PassthroughFs {
     handles: RwLock<BTreeMap<Handle, Arc<HandleData>>>,
     next_handle: AtomicU64,
 
-    map_windows: Mutex<HashMap<u64, u64>>,
+    map_windows: Mutex<HashMap<u64, (u64, u64)>>,
 
     // Whether writeback caching is enabled for this directory. This will only be true when
     // `cfg.writeback` is true and `init` was called with `FsOptions::WRITEBACK_CACHE`.
@@ -3169,11 +3170,8 @@ impl FileSystem for PassthroughFs {
             libc::PROT_READ
         };
 
-        if (moffset + len) > shm_size {
-            return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
-        }
-
-        let guest_addr = guest_shm_base + moffset;
+        let guest_addr =
+            guest_shm_base + window::range(moffset, len, shm_size, window::page_size())?;
 
         debug!("setupmapping: ino {inode:?} guest_addr={guest_addr:x} len={len}");
 
@@ -3216,7 +3214,7 @@ impl FileSystem for PassthroughFs {
         self.map_windows
             .lock()
             .unwrap()
-            .insert(guest_addr, host_addr as u64);
+            .insert(guest_addr, (host_addr as u64, len));
 
         Ok(())
     }
@@ -3234,13 +3232,18 @@ impl FileSystem for PassthroughFs {
         }
 
         for req in requests {
-            let guest_addr = guest_shm_base + req.moffset;
-            if (req.moffset + req.len) > shm_size {
-                return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
-            }
-            let host_addr = match self.map_windows.lock().unwrap().remove(&guest_addr) {
-                Some(a) => a,
-                None => return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL))),
+            let page = window::page_size();
+            let guest_addr = guest_shm_base + window::range(req.moffset, req.len, shm_size, page)?;
+            // Only what was mapped there, with the length it was mapped with.
+            let host_addr = {
+                let mut windows = self.map_windows.lock().unwrap();
+                match windows.get(&guest_addr) {
+                    Some(&(addr, len)) if len == req.len => {
+                        windows.remove(&guest_addr);
+                        addr
+                    }
+                    _ => return Err(einval()),
+                }
             };
             debug!(
                 "removemapping: guest_addr={:x} len={:?}",
