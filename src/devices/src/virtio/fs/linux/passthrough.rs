@@ -829,7 +829,7 @@ impl PassthroughFs {
     fn entry(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
         let entry = self.find(ctx, parent, name)?;
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.told.attributes(version(&entry.attr));
+            data.told.attributes(version(&entry.attr), ctx.pid as u32);
         }
         Ok(entry)
     }
@@ -968,7 +968,7 @@ impl PassthroughFs {
         let file = st.st_mode & libc::S_IFMT == libc::S_IFREG;
         // Not `st_nlink == 0` for a file that is gone: some file systems report that for
         // every file, and `moved()` sees it by its names.
-        let changed = file && sized && data.told.changed(version(&st));
+        let changed = file && sized && data.told.changed(version(&st), ctx.pid as u32);
         let stale = changed || self.moved(inode);
         if self.answer(&ctx, inode, stale, Kind::Open) == Answer::SendBack {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
@@ -1068,7 +1068,7 @@ impl PassthroughFs {
         Err(ebadf())
     }
 
-    fn do_getattr(&self, inode: Inode) -> io::Result<(libc::stat64, Duration)> {
+    fn do_getattr(&self, ctx: Context, inode: Inode) -> io::Result<(libc::stat64, Duration)> {
         let data = self
             .inodes
             .read()
@@ -1078,7 +1078,7 @@ impl PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let st = stat(&data.file)?;
-        data.told.attributes(version(&st));
+        data.told.attributes(version(&st), ctx.pid as u32);
 
         Ok((st, self.cfg.attr_timeout))
     }
@@ -1281,7 +1281,7 @@ impl FileSystem for PassthroughFs {
             r => r?,
         };
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.told.attributes(version(&entry.attr));
+            data.told.attributes(version(&entry.attr), ctx.pid as u32);
             data.told.found();
         }
         Ok(entry)
@@ -1559,16 +1559,16 @@ impl FileSystem for PassthroughFs {
 
     fn getattr(
         &self,
-        _ctx: Context,
+        ctx: Context,
         inode: Inode,
         _handle: Option<Handle>,
     ) -> io::Result<(libc::stat64, Duration)> {
-        self.do_getattr(inode)
+        self.do_getattr(ctx, inode)
     }
 
     fn setattr(
         &self,
-        _ctx: Context,
+        ctx: Context,
         inode: Inode,
         attr: libc::stat64,
         handle: Option<Handle>,
@@ -1706,7 +1706,7 @@ impl FileSystem for PassthroughFs {
             }
         }
 
-        self.do_getattr(inode)
+        self.do_getattr(ctx, inode)
     }
 
     fn rename(

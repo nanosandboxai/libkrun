@@ -715,3 +715,42 @@ fn a_file_without_a_name_is_read_to_its_end() {
     std::fs::write(&f, "again longer than that").unwrap();
     assert!(open(1 | 0o1000).unwrap().1.is_empty());
 }
+
+/// The host saves a file, one thread is told, and others open it before that one has run
+/// again: the guest still has the old size. Each is sent back once and looks it up.
+#[test]
+fn an_open_waits_for_what_another_thread_was_told() {
+    let s = Share::new("threads");
+    let f = s.dir.join("f");
+    std::fs::write(&f, "old").unwrap();
+    let inode = s.lookup("f");
+    let by = |pid| Context { pid, ..ctx() };
+    let lookup = |pid| s.fs.lookup(by(pid), fuse::ROOT_ID, c"f").unwrap().inode;
+    let open = |pid| s.fs.open(by(pid), inode, false, 0);
+    assert_eq!((lookup(1), errno(open(2))), (inode, 0));
+
+    std::fs::write(&f, "a longer text").unwrap();
+    assert_eq!(errno(open(1)), ESTALE);
+    lookup(1);
+    assert_eq!((errno(open(2)), errno(open(3))), (ESTALE, ESTALE));
+    lookup(2);
+    // The first to come back shows that the guest has it. No retry gets a second ESTALE.
+    let first = open(1).unwrap().1;
+    assert!(first.is_empty());
+    assert_eq!((errno(open(2)), errno(open(4))), (0, 0));
+    lookup(3);
+    assert_eq!(errno(open(3)), 0);
+    assert_eq!((errno(open(2)), errno(open(3))), (0, 0));
+
+    // The same after a stat, whose thread has no more requests.
+    std::fs::write(&f, "an even longer text").unwrap();
+    s.fs.getattr(by(1), inode, None).unwrap();
+    assert_eq!(errno(open(2)), ESTALE);
+    lookup(2);
+    assert_eq!((errno(open(2)), errno(open(3))), (0, 0));
+    // Without a name, the file is read past the size.
+    std::fs::write(&f, "the longest text of them all").unwrap();
+    s.fs.getattr(by(1), inode, None).unwrap();
+    assert_eq!(errno(open(2)), ESTALE);
+    assert!(open(2).unwrap().1.contains(OpenOptions::DIRECT_IO));
+}

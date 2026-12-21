@@ -1048,7 +1048,7 @@ impl PassthroughFs {
     fn entry(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
         let entry = self.find(ctx, parent, name)?;
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.told.attributes(version(&entry.attr));
+            data.told.attributes(version(&entry.attr), ctx.pid as u32);
         }
         Ok(entry)
     }
@@ -1205,7 +1205,7 @@ impl PassthroughFs {
             let st = unsafe { st.assume_init() };
             gone = res < 0;
             let file = !gone && st.st_mode & libc::S_IFMT == libc::S_IFREG;
-            changed = file && data.told.changed(version(&st));
+            changed = file && data.told.changed(version(&st), ctx.pid as u32);
         }
         let stale = gone || changed || self.moved(inode);
         Ok((self.answer(ctx, inode, stale, Kind::Open), changed))
@@ -1324,7 +1324,7 @@ impl PassthroughFs {
         };
 
         if let Some(data) = self.inodes.read().unwrap().get(&inode) {
-            data.told.attributes(version(&st));
+            data.told.attributes(version(&st), ctx.pid as u32);
         }
 
         Ok((st, self.cfg.attr_timeout))
@@ -1837,7 +1837,7 @@ impl FileSystem for PassthroughFs {
             r => r?,
         };
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.told.attributes(version(&entry.attr));
+            data.told.attributes(version(&entry.attr), ctx.pid as u32);
             data.told.found();
         }
         Ok(entry)
@@ -2190,7 +2190,7 @@ impl FileSystem for PassthroughFs {
         let fd = open.file.read().unwrap().as_raw_fd();
         let st = fstat(&ctx, self.cfg.semantics, fd, false)?;
         if let Some(data) = self.inodes.read().unwrap().get(&inode) {
-            data.told.attributes(version(&st));
+            data.told.attributes(version(&st), ctx.pid as u32);
         }
         Ok((st, self.cfg.attr_timeout))
     }
