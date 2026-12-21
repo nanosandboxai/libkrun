@@ -596,6 +596,31 @@ mod tests {
         assert_eq!(t.size_at(old, 0, at(10000 + 5000)), Known);
     }
 
+    #[cfg(unix)]
+    fn pause(child: &std::process::Child, stop: bool) {
+        let signal = if stop { libc::SIGSTOP } else { libc::SIGCONT };
+        // Safe because it only signals our own child.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+    }
+
+    #[cfg(windows)]
+    fn pause(child: &std::process::Child, stop: bool) {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtSuspendProcess(process: RawHandle) -> i32;
+            fn NtResumeProcess(process: RawHandle) -> i32;
+        }
+        // Safe because it is the handle of our own child.
+        let status = unsafe {
+            match stop {
+                true => NtSuspendProcess(child.as_raw_handle()),
+                false => NtResumeProcess(child.as_raw_handle()),
+            }
+        };
+        assert_eq!(status, 0);
+    }
+
     /// The VM is paused right after a new size was told: that is no time in which the guest
     /// can have taken it in. In a process of its own, which is stopped for two seconds.
     #[test]
@@ -622,11 +647,9 @@ mod tests {
             .unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         assert!(lines.any(|l| l.unwrap() == "told"));
-        // Safe because it only signals our own child.
-        let signal = |s| assert_eq!(unsafe { libc::kill(child.id() as i32, s) }, 0);
-        signal(libc::SIGSTOP);
+        pause(&child, true);
         std::thread::sleep(Duration::from_secs(2));
-        signal(libc::SIGCONT);
+        pause(&child, false);
         child.stdin.take().unwrap().write_all(b"\n").unwrap();
         // To the end, or the child has nowhere to write.
         let rest: Vec<_> = lines.map(Result::unwrap).collect();
