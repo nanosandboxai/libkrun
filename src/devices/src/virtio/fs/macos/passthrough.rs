@@ -1247,7 +1247,8 @@ impl PassthroughFs {
         kill_priv: bool,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        let flags = self.parse_open_flags(flags as i32);
+        // `create` makes files, this does not.
+        let flags = self.parse_open_flags(flags as i32) & !(libc::O_CREAT | libc::O_EXCL);
 
         let (answer, changed) = self.check_stale(ctx, inode, flags & libc::O_TRUNC == 0)?;
         let stale = || io::Error::from_raw_os_error(bindings::LINUX_ESTALE);

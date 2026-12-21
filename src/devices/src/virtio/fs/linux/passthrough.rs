@@ -1005,6 +1005,8 @@ impl PassthroughFs {
         mut flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
         debug!("do_open: {inode:?}");
+        // `create` makes files, this does not.
+        flags &= !(libc::O_CREAT | libc::O_EXCL) as u32;
         if !self.cap_fowner {
             // O_NOATIME can only be used with CAP_FOWNER or if we are the file
             // owner. Not worth checking the latter, just drop it if we don't
