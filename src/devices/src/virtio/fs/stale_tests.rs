@@ -789,3 +789,40 @@ fn a_new_size_that_the_guest_may_have_dropped_is_not_relied_on() {
     lookup(1);
     assert!(!direct(1) && !direct(3) && !direct(4));
 }
+
+/// A listing that also looks its entries up: the server knows them by their whole names.
+#[test]
+fn a_listing_tells_names_as_a_lookup_does() {
+    let s = Share::new("listed");
+    let names = ["a", "f0", "f1", "longer-name.txt"];
+    for name in names {
+        std::fs::write(s.dir.join(name), "old").unwrap();
+    }
+    let root = fuse::ROOT_ID;
+    let handle = s.fs.opendir(ctx(), root, 0).unwrap().0.unwrap();
+    let mut listed = Vec::new();
+    let r = s.fs.readdirplus(ctx(), root, handle, 1 << 16, 0, |d, e| {
+        listed.push((String::from_utf8(d.name.to_vec()).unwrap(), e.inode));
+        Ok(100)
+    });
+    r.unwrap();
+    // Linux lists the way back as well.
+    listed.retain(|(name, _)| name != "." && name != "..");
+    listed.sort();
+    assert_eq!(
+        listed.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(),
+        names
+    );
+    let minute = std::time::Duration::from_secs(60);
+    for (name, inode) in &listed {
+        let data = s.fs.inodes.read().unwrap().get(inode).cloned().unwrap();
+        let name = CString::new(name.as_str()).unwrap();
+        assert_eq!(data.told.names(minute), [(root, name)]);
+        // Nothing has changed, so an open is served at once.
+        assert_eq!(s.read(*inode).unwrap(), "old");
+    }
+    // One that the host replaced is noticed.
+    std::fs::rename(s.dir.join("f0"), s.dir.join("f0~")).unwrap();
+    std::fs::write(s.dir.join("f0"), "new").unwrap();
+    assert!(is_stale(s.read(listed[1].1)));
+}
