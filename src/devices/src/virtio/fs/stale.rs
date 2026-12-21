@@ -29,6 +29,9 @@ const MAX_SENT_BACK: usize = 1024;
 /// An open is the last request of its system call, so it uses the note up, whatever it
 /// finds. Other requests can be followed by more of the same call, so they leave the note
 /// alone, and it runs out.
+///
+/// The note of a thread that was killed stays until then. If another gets its number and
+/// has just looked the inode up, one check of its open is left out.
 #[derive(Debug, Default)]
 pub(super) struct SentBack(Mutex<HashMap<u32, Note>>);
 
@@ -591,6 +594,45 @@ mod tests {
         assert_eq!(t.size_at(old, 0, at(10000 + 4999)), Old);
         // Nobody came back; the guest asks by itself now.
         assert_eq!(t.size_at(old, 0, at(10000 + 5000)), Known);
+    }
+
+    /// The VM is paused right after a new size was told: that is no time in which the guest
+    /// can have taken it in. In a process of its own, which is stopped for two seconds.
+    #[test]
+    fn a_pause_is_no_time_for_the_guest() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "KRUN_TEST_PAUSED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let t = Told::default();
+            t.attributes(version(1, 0), 2, false);
+            t.attributes(version(2, 0), 1, false);
+            println!("\ntold");
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            println!("\nsize {:?}", t.size(version(2, 0), 1));
+            return;
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(lines.any(|l| l.unwrap() == "told"));
+        // Safe because it only signals our own child.
+        let signal = |s| assert_eq!(unsafe { libc::kill(child.id() as i32, s) }, 0);
+        signal(libc::SIGSTOP);
+        std::thread::sleep(Duration::from_secs(2));
+        signal(libc::SIGCONT);
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        // To the end, or the child has nowhere to write.
+        let rest: Vec<_> = lines.map(Result::unwrap).collect();
+        let size = rest.iter().find(|l| l.starts_with("size"));
+        assert_eq!(size.map(String::as_str), Some("size Unsure"));
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]

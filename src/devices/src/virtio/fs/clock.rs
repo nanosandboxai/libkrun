@@ -2,17 +2,16 @@
 //!
 //! What the guest has done "by now" is known from how long ago it was told. When the VM is
 //! paused, or the computer sleeps, the guest does nothing, and other clocks go on. So a
-//! thread counts short steps, and one that took much longer is a gap that does not count.
-//! It needs no signal and no hook at resume, and it only runs while somebody asks.
+//! thread counts short steps, and one that took longer counts no more than that. It needs
+//! no signal and no hook at resume, and it only runs while somebody asks.
 
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// As much as a pause of any length counts. Under load the clock goes slow, which only
+/// makes others wait longer. It never goes fast.
 const STEP: Duration = Duration::from_millis(100);
-/// Anything longer between two steps is a gap. Under load the clock may go slow or stand
-/// still, which only makes others wait longer. It never goes fast.
-const GAP: Duration = Duration::from_millis(250);
 /// Longer than the times by which `stale` trusts the guest.
 const IDLE: Duration = Duration::from_secs(10);
 
@@ -38,10 +37,7 @@ impl Clock {
     }
 
     fn advance(&mut self, at: Instant) {
-        let step = at.saturating_duration_since(self.step);
-        if step <= GAP {
-            self.now += step;
-        }
+        self.now += at.saturating_duration_since(self.step).min(STEP);
         self.step = at;
     }
 
@@ -82,7 +78,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_gap_does_not_count() {
+    fn a_gap_counts_as_one_step() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut c = Clock::new(start);
@@ -94,12 +90,12 @@ mod tests {
         for ms in [60_300, 61_200, 63_000] {
             assert!(c.tick(at(ms)));
         }
-        assert_eq!(c.now, at(300));
+        assert_eq!(c.now, at(600));
         assert!(c.tick(at(63_100)));
-        assert_eq!(c.now, at(400));
+        assert_eq!(c.now, at(700));
         // It stops when nobody asks.
         let steps = (1..).take_while(|n| c.tick(at(63_100 + n * 100))).count();
-        assert_eq!((steps, c.ticking), (95, false));
+        assert_eq!((steps, c.ticking), (92, false));
     }
 
     #[test]
