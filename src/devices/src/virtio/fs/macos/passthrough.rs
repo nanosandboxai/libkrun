@@ -15,7 +15,7 @@ use std::path::Path;
 use std::ptr::null_mut;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use crossbeam_channel::{unbounded, Sender};
@@ -57,6 +57,8 @@ struct InodeData {
     dev: i32,
     refcount: AtomicU64,
     unlinked_fd: AtomicI64,
+    /// The handles the guest has open.
+    open: Mutex<Vec<Weak<HandleData>>>,
     told: Told,
 }
 
@@ -724,13 +726,61 @@ impl PassthroughFs {
         debug!("inode_to_handle: path={}", cstr.to_string_lossy());
 
         if supports_fd {
-            let unlinked_fd = data.unlinked_fd.load(Ordering::Acquire);
+            let mut unlinked_fd = data.unlinked_fd.load(Ordering::Acquire);
+            if unlinked_fd < 0 && self.gone_while_open(&data, &cstr) {
+                unlinked_fd = data.unlinked_fd.load(Ordering::Acquire);
+            }
             if unlinked_fd >= 0 {
                 return Ok(InodeHandle::Fd(unlinked_fd as RawFd));
             }
         }
 
         Ok(InodeHandle::Path(cstr))
+    }
+
+    /// Whether the host removed the file while the guest has it open. Then keep a
+    /// descriptor of it, as for a file the guest itself removes. The guest's kernel does not
+    /// say which open file fstat, fchmod and the like are for, and repeats none of them.
+    fn gone_while_open(&self, data: &InodeData, path: &CStr) -> bool {
+        let open = data.open.lock().unwrap().iter().find_map(Weak::upgrade);
+        let Some(open) = open else {
+            return false;
+        };
+        let mut st = MaybeUninit::<bindings::stat64>::zeroed();
+        // Safe because the kernel only writes to `st`, and we check the return value.
+        if unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) } == 0
+            || io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
+        {
+            return false;
+        }
+        // Safe because the descriptor is open, and we check the return value.
+        let fd = unsafe {
+            let file = open.file.read().unwrap();
+            libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0)
+        };
+        if fd < 0 {
+            return false;
+        }
+        let (new, set, fail) = (fd as i64, Ordering::AcqRel, Ordering::Acquire);
+        if data
+            .unlinked_fd
+            .compare_exchange(-1, new, set, fail)
+            .is_err()
+        {
+            // Another thread was faster.
+            unsafe { libc::close(fd) };
+        }
+        true
+    }
+
+    fn insert_handle(&self, handle: Handle, data: HandleData) {
+        let data = Arc::new(data);
+        if let Some(inode) = self.inodes.read().unwrap().get(&data.inode) {
+            let mut open = inode.open.lock().unwrap();
+            open.retain(|h| h.strong_count() > 0);
+            open.push(Arc::downgrade(&data));
+        }
+        self.handles.write().unwrap().insert(handle, data);
     }
 
     fn name_to_path(&self, parent: Inode, name: &CStr) -> io::Result<CString> {
@@ -933,6 +983,7 @@ impl PassthroughFs {
                     dev: st.st_dev,
                     refcount: AtomicU64::new(1),
                     unlinked_fd: AtomicI64::new(-1),
+                    open: Mutex::default(),
                     told: Told::default(),
                 }),
             );
@@ -1067,9 +1118,7 @@ impl PassthroughFs {
             .get(&inode)
             .cloned()
             .ok_or_else(ebadf)?;
-        // The guest deleted it, or renamed another file over it.
-        let unlinked = data.unlinked_fd.load(Ordering::Acquire) >= 0;
-        let mut stale = !unlinked && self.moved(inode);
+        let mut stale = self.moved(inode);
         if !stale && sized {
             let mut st = MaybeUninit::<bindings::stat64>::zeroed();
             // Safe because the kernel only writes to `st`, and we check the return value.
@@ -1117,6 +1166,9 @@ impl PassthroughFs {
             r => r?,
         };
         let file = RwLock::new(file);
+        if flags & libc::O_TRUNC != 0 {
+            self.guest_writes(inode);
+        }
 
         // If O_TRUNC and kill_priv (OPEN_KILL_SUIDGID), clear security.capability and suid/sgid
         if (flags & libc::O_TRUNC) != 0 && kill_priv {
@@ -1149,7 +1201,7 @@ impl PassthroughFs {
             dirstream: Mutex::new(DirStream::new()),
         };
 
-        self.handles.write().unwrap().insert(handle, Arc::new(data));
+        self.insert_handle(handle, data);
 
         let mut opts = OpenOptions::empty();
         match self.cfg.cache_policy {
@@ -1280,6 +1332,7 @@ impl PassthroughFs {
         }
 
         if res == 0 {
+            self.forget_name(parent, name);
             if let Some(unlinked_fd) = unlinked_fd {
                 match self.store_unlinked_fd(&ctx, unlinked_fd) {
                     // The tracked inode took ownership of the fd.
@@ -1646,6 +1699,7 @@ impl FileSystem for PassthroughFs {
                 dev: st.st_dev,
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
+                open: Mutex::default(),
                 told: Told::default(),
             }),
         );
@@ -1930,7 +1984,7 @@ impl FileSystem for PassthroughFs {
             dirstream: Mutex::new(DirStream::new()),
         };
 
-        self.handles.write().unwrap().insert(handle, Arc::new(data));
+        self.insert_handle(handle, data);
 
         let mut opts = OpenOptions::empty();
         match self.cfg.cache_policy {
@@ -2131,6 +2185,7 @@ impl FileSystem for PassthroughFs {
         }
 
         if valid.contains(SetattrValid::SIZE) {
+            self.guest_writes(inode);
             // Safe because this doesn't modify any memory and we check the return value.
             match ihandle {
                 InodeHandle::Fd(fd) => {
@@ -2341,6 +2396,7 @@ impl FileSystem for PassthroughFs {
 
             // The rename happened; what follows is only what we know of the names, and the
             // host may have changed them again.
+            self.forget_name(newdir, newname);
             let _ = self.renamed(ctx, (olddir, oldname), (newdir, newname));
             if ((flags as i32) & bindings::LINUX_RENAME_EXCHANGE) != 0 {
                 let _ = self.renamed(ctx, (newdir, newname), (olddir, oldname));

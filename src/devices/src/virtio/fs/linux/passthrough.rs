@@ -944,6 +944,9 @@ impl PassthroughFs {
             };
             self.open_inode(inode, flags as i32)?
         };
+        if flags as i32 & libc::O_TRUNC != 0 {
+            self.guest_writes(inode);
+        }
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
@@ -1029,6 +1032,7 @@ impl PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::unlinkat(data.file.as_raw_fd(), name.as_ptr(), flags) };
         if res == 0 {
+            self.forget_name(parent, name);
             Ok(())
         } else {
             Err(io::Error::last_os_error())
@@ -1586,6 +1590,7 @@ impl FileSystem for PassthroughFs {
         }
 
         if valid.contains(SetattrValid::SIZE) {
+            self.guest_writes(inode);
             // Safe because this doesn't modify any memory and we check the return value.
             let res = match data {
                 Data::Handle(fd) => unsafe { libc::ftruncate(fd, attr.st_size) },
@@ -1680,6 +1685,7 @@ impl FileSystem for PassthroughFs {
         };
         if res == 0 {
             // It happened; what follows is only what we know of the names.
+            self.forget_name(newdir, newname);
             let _ = self.renamed(ctx, (olddir, oldname), (newdir, newname));
             if flags & libc::RENAME_EXCHANGE != 0 {
                 let _ = self.renamed(ctx, (newdir, newname), (olddir, oldname));

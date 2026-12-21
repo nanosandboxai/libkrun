@@ -45,6 +45,11 @@ impl Share {
         let file = handles[&handle.unwrap()].file.read().unwrap();
         let mut buf = [0; 64];
         let n = file.read_at(&mut buf, 0)?;
+        drop(file);
+        drop(handles);
+        let handle = handle.unwrap();
+        self.fs
+            .release(ctx(), inode, 0, handle, false, false, None)?;
         Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
     }
 }
@@ -86,14 +91,105 @@ fn a_deleted_file_that_is_still_open_can_be_opened_again() {
     let s = Share::new("deleted");
     std::fs::write(s.dir.join("f"), "text").unwrap();
     let inode = s.lookup("f");
+    let (handle, _) = s.fs.open(ctx(), inode, false, 2).unwrap();
     let name = CString::new("f").unwrap();
     s.fs.unlink(ctx(), fuse::ROOT_ID, &name).unwrap();
-    // As through /proc/self/fd: the kernel repeats the open with the same inode.
-    // macOS keeps a descriptor of such a file, and knows it by that.
-    if cfg!(target_os = "linux") {
-        assert!(is_stale(s.read(inode)));
-    }
+    // As through /proc/self/fd. The guest took the name away itself, so nothing is stale.
     assert_eq!(s.read(inode).unwrap(), "text");
+    by_descriptor(&s, inode, handle.unwrap());
+}
+
+/// What programs do with a file by its descriptor, sent without the handle: it works as
+/// on a file with a name, and never gets ESTALE, which the kernel would not repeat.
+fn by_descriptor(s: &Share, inode: Inode, handle: Handle) {
+    let get = |h| {
+        s.fs.getattr(ctx(), inode, h)
+            .map_err(|e| s.fs.inode_error(ctx(), e))
+    };
+    let set = |st, what| {
+        let r = s.fs.setattr(ctx(), inode, st, None, what);
+        r.map_err(|e| s.fs.inode_error(ctx(), e)).unwrap()
+    };
+    let mut st = get(None).unwrap().0;
+    st.st_mode = (st.st_mode & !0o777) | 0o640;
+    assert_eq!(set(st, SetattrValid::MODE).0.st_mode & 0o777, 0o640);
+    set(st, SetattrValid::ATIME_NOW | SetattrValid::MTIME_NOW);
+    // Only ftruncate names its handle.
+    st.st_size = 2;
+    let size = SetattrValid::SIZE;
+    let set = s.fs.setattr(ctx(), inode, st, Some(handle), size);
+    assert_eq!(set.unwrap().0.st_size, 2);
+    assert_eq!(get(Some(handle)).unwrap().0.st_size, 2);
+    #[cfg(target_os = "macos")]
+    s.fs.setxattr(ctx(), inode, c"user.x", b"v", 0).unwrap();
+}
+
+/// The host deletes, or replaces, a file that the guest has open.
+#[test]
+fn a_file_the_host_deleted_works_while_it_is_open() {
+    for (n, replaced) in [false, true].into_iter().enumerate() {
+        let s = Share::new(&format!("host-deleted-{n}"));
+        let f = s.dir.join("f");
+        std::fs::write(&f, "text").unwrap();
+        let inode = s.lookup("f");
+        let first = s.fs.open(ctx(), inode, false, 0).unwrap().0.unwrap();
+        let handle = s.fs.open(ctx(), inode, false, 2).unwrap().0.unwrap();
+        s.fs.release(ctx(), inode, 0, first, false, false, None)
+            .unwrap();
+        if replaced {
+            std::fs::write(s.dir.join("n"), "new").unwrap();
+            std::fs::rename(s.dir.join("n"), &f).unwrap();
+        } else {
+            std::fs::remove_file(&f).unwrap();
+        }
+        by_descriptor(&s, inode, handle);
+        // By its name it is another file, or none.
+        assert_eq!(errno(s.fs.open(ctx(), inode, false, 0)), ESTALE);
+        if replaced {
+            let new = s.lookup("f");
+            assert_eq!(s.read(new).unwrap(), "new");
+        } else {
+            assert_eq!(errno(s.fs.lookup(ctx(), fuse::ROOT_ID, c"f")), ENOENT);
+        }
+    }
+}
+
+/// A temporary name that is linked or renamed to the final one and removed, as git writes
+/// its objects; a name that another file takes; and sizes the guest sets itself.
+#[test]
+fn what_the_guest_changes_itself_is_not_stale() {
+    let s = Share::new("own-changes");
+    let root = fuse::ROOT_ID;
+    for name in ["tmp", "old", "other"] {
+        std::fs::write(s.dir.join(name), name).unwrap();
+    }
+    let tmp = s.lookup("tmp");
+    let linked = s.fs.link(ctx(), tmp, root, c"object").unwrap().inode;
+    assert_eq!(linked, tmp);
+    s.fs.unlink(ctx(), root, c"tmp").unwrap();
+    assert_eq!(s.read(tmp).unwrap(), "tmp");
+    // The host's change to a file like that is seen all the same.
+    std::fs::rename(s.dir.join("object"), s.dir.join("object~")).unwrap();
+    std::fs::write(s.dir.join("object"), "new").unwrap();
+    assert!(is_stale(s.read(tmp)));
+    assert_ne!(s.lookup("object"), tmp);
+
+    let (old, other) = (s.lookup("old"), s.lookup("other"));
+    let (handle, _) = s.fs.open(ctx(), old, false, 0).unwrap();
+    s.fs.rename(ctx(), root, c"other", root, c"old", 0).unwrap();
+    assert_eq!(s.read(old).unwrap(), "old");
+    assert_eq!(s.read(other).unwrap(), "other");
+    s.fs.release(ctx(), old, 0, handle.unwrap(), false, false, None)
+        .unwrap();
+
+    // O_TRUNC: the guest's kernel sets the size to 0 without asking.
+    s.fs.open(ctx(), other, false, 1 | 0o1000).unwrap();
+    assert_eq!(s.read(other).unwrap(), "");
+    let mut st = s.fs.getattr(ctx(), other, None).unwrap().0;
+    st.st_size = 3;
+    s.fs.setattr(ctx(), other, st, None, SetattrValid::SIZE)
+        .unwrap();
+    assert_eq!(s.read(other).unwrap(), "\0\0\0");
 }
 
 #[test]
