@@ -147,13 +147,8 @@ fn a_file_the_host_kept_as_a_backup_is_not_the_one_of_that_name() {
     assert_eq!(s.read(old).unwrap(), "old");
     // By its new name it is good, once the old one has timed out.
     assert_eq!(s.lookup("f~"), old);
-    s.fs.inodes
-        .read()
-        .unwrap()
-        .get(&old)
-        .unwrap()
-        .told
-        .forget_name(1, c"f");
+    let data = s.fs.inodes.read().unwrap().get(&old).cloned().unwrap();
+    s.fs.names.forget(1, c"f", old, &data.told);
     assert_eq!(s.read(old).unwrap(), "old");
 }
 
@@ -194,6 +189,7 @@ fn a_file_the_guest_renamed_is_good() {
     s.fs.rename(ctx(), root, c"g", root, c"f", 0).unwrap();
     assert!(is_stale(s.read(f)));
 }
+
 fn errno<T>(r: io::Result<T>) -> i32 {
     r.err().and_then(|e| e.raw_os_error()).unwrap_or(0)
 }
@@ -260,6 +256,38 @@ fn a_program_in_the_old_folder_sees_no_estale() {
     assert_eq!(errno(s.fs.lookup(other, dir, c"f")), ENOENT);
     assert_eq!(errno(s.fs.lookup(other, dir, c"f")), ENOENT);
     assert_eq!(errno(s.fs.lookup(other, dir, c"f")), ENOENT);
+}
+
+/// A deleted file that a program wants to create: the kernel still believes in the name
+/// and sends an open. The ESTALE makes it look the name up, find nothing, and create.
+#[test]
+fn a_deleted_file_is_created_anew() {
+    for (n, folder) in [false, true].into_iter().enumerate() {
+        let s = Share::new(&format!("create-{n}"));
+        let d = s.dir.join("d");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("f"), "old").unwrap();
+        let mut dir = s.lookup("d");
+        let f = s.fs.lookup(ctx(), dir, c"f").unwrap().inode;
+        if folder {
+            std::fs::remove_dir_all(&d).unwrap();
+            std::fs::create_dir(&d).unwrap();
+        } else {
+            std::fs::remove_file(d.join("f")).unwrap();
+        }
+        let write = libc::O_WRONLY as u32;
+        assert_eq!(errno(s.fs.open(ctx(), f, false, write)), ESTALE);
+        // The retry, from the top.
+        dir = if folder { s.lookup("d") } else { dir };
+        assert_eq!(errno(s.fs.lookup(ctx(), dir, c"f")), ENOENT);
+        assert_eq!(errno(s.fs.lookup(ctx(), dir, c"f")), ENOENT);
+        // O_CREAT | O_EXCL
+        let flags = write | 0o300;
+        let ext = Extensions::default();
+        let made = s.fs.create(ctx(), dir, c"f", 0o644, false, flags, 0, ext);
+        assert_eq!(errno(made), 0);
+        assert!(d.join("f").exists());
+    }
 }
 
 /// Requests of the guest's kernel itself, and of threads it has no number for.

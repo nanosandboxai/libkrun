@@ -33,7 +33,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::stale::{Answer, SentBack, Told, Version};
+use super::super::stale::{Answer, Names, SentBack, Told, Version};
 
 const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
 const SECURITY_CAPABILITY: &[u8] = b"security.capability\0";
@@ -668,6 +668,8 @@ pub struct PassthroughFs {
 
     /// Who got an ESTALE and is about to come back.
     sent_back: SentBack,
+    /// Where the names led that the guest looked up.
+    names: Names,
     announce_submounts: AtomicBool,
     cfg: Config,
 }
@@ -701,6 +703,7 @@ impl PassthroughFs {
 
             writeback: AtomicBool::new(false),
             sent_back: SentBack::default(),
+            names: Names::default(),
             announce_submounts: AtomicBool::new(false),
             cfg,
         })
@@ -938,7 +941,7 @@ impl PassthroughFs {
         };
 
         if let Some(data) = self.inodes.read().unwrap().get(&inode) {
-            data.told.found_by(parent, name);
+            self.names.found(parent, name, inode, &data.told);
         }
 
         Ok(Entry {
@@ -961,21 +964,36 @@ impl PassthroughFs {
     fn renamed(&self, ctx: Context, old: (Inode, &CStr), new: (Inode, &CStr)) -> io::Result<()> {
         let entry = self.find(ctx, new.0, new.1)?;
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.told.forget_name(old.0, old.1);
+            self.names.forget(old.0, old.1, entry.inode, &data.told);
         }
         self.forget(ctx, entry.inode, 1);
         Ok(())
     }
 
-    /// Whether the guest was led somewhere by this name before; then forget it. A search
-    /// through all inodes, but only for a name that is gone from a folder that was moved.
+    /// Whether the guest was led somewhere by this name before; then forget it.
     fn forget_name(&self, parent: Inode, name: &CStr) -> bool {
-        let inodes = self.inodes.read().unwrap();
-        let found: Vec<_> = inodes
-            .values()
-            .filter(|data| data.told.forget_name(parent, name))
-            .collect();
-        !found.is_empty()
+        let Some(inode) = self.names.get(parent, name) else {
+            return false;
+        };
+        let Some(data) = self.inodes.read().unwrap().get(&inode).cloned() else {
+            return false;
+        };
+        self.names.forget(parent, name, inode, &data.told);
+        true
+    }
+
+    /// Give back references of the guest to an inode.
+    fn forget_refs(
+        &self,
+        inodes: &mut MultikeyBTreeMap<Inode, InodeAltKey, Arc<InodeData>>,
+        inode: Inode,
+        count: u64,
+    ) {
+        let data = inodes.get(&inode).cloned();
+        forget_one(inodes, inode, count);
+        if let Some(data) = data.filter(|_| inodes.get(&inode).is_none()) {
+            self.names.forget_inode(inode, &data.told);
+        }
     }
 
     /// Whether the host moved the inode, or a folder above it, away from a name that the
@@ -1694,14 +1712,14 @@ impl FileSystem for PassthroughFs {
     fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
         let mut inodes = self.inodes.write().unwrap();
 
-        forget_one(&mut inodes, inode, count)
+        self.forget_refs(&mut inodes, inode, count)
     }
 
     fn batch_forget(&self, _ctx: Context, requests: Vec<(Inode, u64)>) {
         let mut inodes = self.inodes.write().unwrap();
 
         for (inode, count) in requests {
-            forget_one(&mut inodes, inode, count)
+            self.forget_refs(&mut inodes, inode, count)
         }
     }
 

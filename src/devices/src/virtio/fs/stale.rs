@@ -120,32 +120,38 @@ impl Told {
         self.0.lock().unwrap().version = None;
     }
 
-    /// The guest looked `name` up in `parent`, and it led here.
-    pub(super) fn found_by(&self, parent: u64, name: &CStr) {
+    /// The guest looked `name` up in `parent`, and it led here. Returns the names that are
+    /// dropped for it.
+    fn found_by(&self, parent: u64, name: &CStr) -> Vec<(u64, CString)> {
         let mut state = self.0.lock().unwrap();
         // The others only while they matter to `names()`; one that is alone stays, so that
-        // `has_name()` knows it for as long as the guest may have it.
+        // `Names` knows it for as long as the guest may have it.
+        let mut dropped = Vec::new();
         state.names.retain(|n| {
-            (n.parent != parent || n.name.as_c_str() != name) && n.at.elapsed() <= KEEP_OTHER_NAMES
+            let same = n.parent == parent && n.name.as_c_str() == name;
+            let old = n.at.elapsed() > KEEP_OTHER_NAMES;
+            if old && !same {
+                dropped.push((n.parent, n.name.clone()));
+            }
+            !same && !old
         });
         if state.names.len() == MAX_NAMES {
-            state.names.remove(0);
+            let n = state.names.remove(0);
+            dropped.push((n.parent, n.name));
         }
         state.names.push(Name {
             parent,
             name: name.to_owned(),
             at: Instant::now(),
         });
+        dropped
     }
 
-    /// This name does not lead here any more, and the guest knows. Returns whether it did.
-    pub(super) fn forget_name(&self, parent: u64, name: &CStr) -> bool {
+    fn forget_name(&self, parent: u64, name: &CStr) {
         let mut state = self.0.lock().unwrap();
-        let before = state.names.len();
         state
             .names
             .retain(|n| n.parent != parent || n.name.as_c_str() != name);
-        state.names.len() < before
     }
 
     /// The names looked up at most `timeout` ago. The guest's kernel looks an older one
@@ -168,6 +174,49 @@ impl Told {
             .unwrap()
             .version
             .is_some_and(|told| told != now)
+    }
+}
+
+/// Where each name led the guest, for all inodes: the counterpart of the names in `Told`.
+#[derive(Debug, Default)]
+pub(super) struct Names(Mutex<HashMap<(u64, CString), u64>>);
+
+impl Names {
+    /// The guest looked `name` up in `parent`, and it led to `inode`.
+    pub(super) fn found(&self, parent: u64, name: &CStr, inode: u64, told: &Told) {
+        let mut names = self.0.lock().unwrap();
+        for dropped in told.found_by(parent, name) {
+            remove_if(&mut names, dropped, inode);
+        }
+        names.insert((parent, name.to_owned()), inode);
+    }
+
+    /// The name does not lead to `inode` any more, and the guest knows.
+    pub(super) fn forget(&self, parent: u64, name: &CStr, inode: u64, told: &Told) {
+        let mut names = self.0.lock().unwrap();
+        told.forget_name(parent, name);
+        remove_if(&mut names, (parent, name.to_owned()), inode);
+    }
+
+    /// The inode that the name led to last, if the guest had it.
+    pub(super) fn get(&self, parent: u64, name: &CStr) -> Option<u64> {
+        let names = self.0.lock().unwrap();
+        names.get(&(parent, name.to_owned())).copied()
+    }
+
+    /// The guest has forgotten the whole inode.
+    pub(super) fn forget_inode(&self, inode: u64, told: &Told) {
+        let mut names = self.0.lock().unwrap();
+        for n in std::mem::take(&mut told.0.lock().unwrap().names) {
+            remove_if(&mut names, (n.parent, n.name), inode);
+        }
+    }
+}
+
+/// Another inode may have the name by now.
+fn remove_if(names: &mut HashMap<(u64, CString), u64>, name: (u64, CString), inode: u64) {
+    if names.get(&name) == Some(&inode) {
+        names.remove(&name);
     }
 }
 
@@ -236,23 +285,34 @@ mod tests {
 
     #[test]
     fn names_are_kept_while_the_guest_may_use_them() {
-        let s = Told::default();
+        let (all, s) = (Names::default(), Told::default());
         let (f, g) = (c"f", c"g");
-        s.found_by(1, f);
-        s.found_by(1, g);
-        s.found_by(1, f);
-        s.found_by(2, f);
+        for (parent, name) in [(1, f), (1, g), (1, f), (2, f)] {
+            all.found(parent, name, 9, &s);
+        }
         let minute = Duration::from_secs(60);
         let names = vec![(1, g.to_owned()), (1, f.to_owned()), (2, f.to_owned())];
         assert_eq!(s.names(minute), names);
-        assert!(s.forget_name(1, f) && !s.forget_name(1, f));
-        assert_eq!(s.names(minute).len(), 2);
+        assert_eq!(all.get(1, f), Some(9));
+        all.forget(1, f, 9, &s);
+        assert_eq!((all.get(1, f), s.names(minute).len()), (None, 2));
         s.0.lock().unwrap().names[0].at -= Duration::from_secs(7);
         assert_eq!(s.names(Duration::from_secs(5)), [(2, f.to_owned())]);
-        for i in 0..100 {
-            s.found_by(i, f);
+        // Still known, until there are too many or it is old beside others.
+        assert_eq!(all.get(1, g), Some(9));
+        s.0.lock().unwrap().names[0].at -= KEEP_OTHER_NAMES;
+        for i in 10..110 {
+            all.found(i, f, 9, &s);
         }
         assert_eq!(s.names(minute).len(), MAX_NAMES);
+        assert_eq!(all.0.lock().unwrap().len(), MAX_NAMES);
+        assert_eq!((all.get(1, g), all.get(109, f)), (None, Some(9)));
+        // A name that leads to another file now stays that one's.
+        let other = Told::default();
+        all.found(109, f, 10, &other);
+        all.forget_inode(9, &s);
+        assert_eq!(all.0.lock().unwrap().len(), 1);
+        assert_eq!(all.get(109, f), Some(10));
     }
 
     #[test]
