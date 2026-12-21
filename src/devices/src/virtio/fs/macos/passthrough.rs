@@ -2201,7 +2201,7 @@ impl FileSystem for PassthroughFs {
         }
 
         if let Ok(n) = &result {
-            self.guest_wrote(inode, f.as_raw_fd(), offset + *n as u64);
+            self.guest_wrote(inode, f.as_raw_fd(), offset.saturating_add(*n as u64));
         }
         result
     }
@@ -3013,6 +3013,11 @@ impl FileSystem for PassthroughFs {
         offset: u64,
         length: u64,
     ) -> io::Result<()> {
+        let end = offset
+            .checked_add(length)
+            .filter(|end| *end <= i64::MAX as u64)
+            .ok_or_else(einval)?;
+
         let data = self
             .handles
             .read()
@@ -3041,11 +3046,11 @@ impl FileSystem for PassthroughFs {
                 // but this one doesn't allow us to allocate arbitrary ranges, only allocate
                 // blocks to the file's end.
                 //
-                // The best thing we can do here is extend the file to (offset + length).
+                // The best thing we can do here is extend the file to (end).
                 // This doesn't adhere to the same semantics, but should work fine (albeit
                 // less performant) for most guest applications.
                 let st = fstat(&ctx, self.cfg.semantics, fd, true)?;
-                let new_length = (offset + length) as i64;
+                let new_length = end as i64;
 
                 if keep_size {
                     // Check the number of allocated blocks instead of the file size.
@@ -3067,7 +3072,7 @@ impl FileSystem for PassthroughFs {
                     }
                 } else {
                     if st.st_size >= new_length {
-                        self.guest_wrote(inode, fd, offset + length);
+                        self.guest_wrote(inode, fd, end);
                         return Ok(());
                     }
                     let res = unsafe { libc::ftruncate(fd, new_length) };
@@ -3097,7 +3102,7 @@ impl FileSystem for PassthroughFs {
             _ => unreachable!(),
         }
 
-        self.guest_wrote(inode, fd, if keep_size { 0 } else { offset + length });
+        self.guest_wrote(inode, fd, if keep_size { 0 } else { end });
         Ok(())
     }
 

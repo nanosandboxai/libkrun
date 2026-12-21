@@ -21,7 +21,7 @@ use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
 use super::passthrough::{self, PassthroughFs};
 use super::read_only::PassthroughFsRo;
-use super::server::Server;
+use super::server::{self, Server};
 use super::virtual_entry::VirtualDirEntry;
 use crate::virtio::{InterruptTransport, VirtioShmRegion};
 
@@ -209,47 +209,64 @@ impl FsWorker {
             error!("Failed to get queue event: {e:?}");
         }
 
+        self.process_all(queue_index);
+    }
+
+    fn process_all(&mut self, queue_index: usize) {
+        let mut more = false;
         loop {
             self.queues[queue_index]
                 .disable_notification(&self.mem)
                 .unwrap();
 
-            self.process_queue(queue_index);
+            let found = self.process_queue(queue_index);
 
-            if !self.queues[queue_index]
+            // An entry that is no request stays in the queue. Wait for the next event, or
+            // it would be looked at for ever.
+            if more && !found {
+                warn!("Fs: queue {queue_index} has an invalid entry");
+                let _ = self.queues[queue_index].enable_notification(&self.mem);
+                break;
+            }
+            more = self.queues[queue_index]
                 .enable_notification(&self.mem)
-                .unwrap()
-            {
+                .unwrap();
+            if !more {
                 break;
             }
         }
     }
 
-    fn process_queue(&mut self, queue_index: usize) {
+    /// Returns whether there was a request.
+    fn process_queue(&mut self, queue_index: usize) -> bool {
+        let mut found = false;
         let queue = &mut self.queues[queue_index];
         while let Some(head) = queue.pop(&self.mem) {
-            let reader = Reader::new(&self.mem, head.clone())
-                .map_err(FsError::QueueReader)
-                .unwrap();
-            let writer = Writer::new(&self.mem, head.clone())
-                .map_err(FsError::QueueWriter)
-                .unwrap();
-
-            let len = match self.server.handle_message(
-                reader,
-                writer,
-                self.allow_idmap,
-                &self.shm_region,
-                &self.exit_code,
-                #[cfg(target_os = "macos")]
-                &self.map_sender,
-            ) {
-                Ok(len) => len,
-                Err(e) => {
-                    error!("error handling message: {e:?}");
-                    0
-                }
+            found = true;
+            let reader = Reader::new(&self.mem, head.clone());
+            let writer = Writer::new(&self.mem, head.clone());
+            let len = match (reader, writer) {
+                (Ok(reader), Ok(writer)) => self.server.handle_message(
+                    reader,
+                    writer,
+                    self.allow_idmap,
+                    &self.shm_region,
+                    &self.exit_code,
+                    #[cfg(target_os = "macos")]
+                    &self.map_sender,
+                ),
+                (Err(e), _) => Err(FsError::QueueReader(e)),
+                (_, Err(e)) => Err(FsError::QueueWriter(e)),
             };
+            let len = len.unwrap_or_else(|e| {
+                error!("error handling message: {e:?}");
+                let reader = Reader::new(&self.mem, head.clone());
+                let writer = Writer::new(&self.mem, head.clone());
+                match (reader, writer) {
+                    (Ok(r), Ok(w)) => server::reply_failed(r, w),
+                    _ => 0,
+                }
+            });
 
             if let Err(e) = queue.add_used(&self.mem, head.index, len as u32) {
                 error!("failed to add used elements to the queue: {e:?}");
@@ -259,5 +276,82 @@ impl FsWorker {
                 self.interrupt.signal_used_queue();
             }
         }
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::queue::tests::VirtQueue;
+    use super::*;
+    use crate::legacy::DummyIrqChip;
+    use vm_memory::{Bytes, GuestAddress};
+
+    const NEXT: u16 = 1;
+    const WRITE: u16 = 2;
+    const HEADER: u64 = 0x1000;
+    const REPLY: u64 = 0x2000;
+
+    /// One request in the queue: descriptors (address, length, flags), and its place.
+    fn reply(descriptors: &[(u64, u32, u16)], head: u16, request: &[u32]) -> (u16, Vec<i32>) {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        for (i, (addr, len, flags)) in descriptors.iter().enumerate() {
+            vq.dtable[i].set(*addr, *len, *flags, i as u16 + 1);
+        }
+        for (i, word) in request.iter().enumerate() {
+            let at = GuestAddress(HEADER + 4 * i as u64);
+            mem.write_obj(*word, at).unwrap();
+        }
+        vq.avail.ring[0].set(head);
+        vq.avail.idx.set(1);
+        let interrupt = InterruptTransport::new(DummyIrqChip::new().into(), "fs".into());
+        let queues = vec![vq.create_queue()];
+        let mut worker = FsWorker::new(
+            queues,
+            Vec::new(),
+            interrupt.unwrap(),
+            mem.clone(),
+            false,
+            None,
+            None,
+            false,
+            Vec::new(),
+            None,
+            EventFd::new(0).unwrap(),
+            Arc::default(),
+            #[cfg(target_os = "macos")]
+            None,
+        )
+        .unwrap();
+        worker.process_all(0);
+        let out = (0..4).map(|i| mem.read_obj(GuestAddress(REPLY + 4 * i)).unwrap());
+        (vq.used.idx.get(), out.collect())
+    }
+
+    #[test]
+    fn a_malformed_request_gets_an_error_and_the_next_one_its_turn() {
+        // FUSE_READ of 4 bytes, by its header: length, opcode, unique, inode, ...
+        let mut read = vec![80, 15, 7, 0, 1, 0, 0, 0, 0, 0];
+        read.extend([0, 0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        let request = (HEADER, 80, NEXT);
+        let eio = [16, -5, 7, 0];
+
+        // A message that is cut short, or of no kind that there is.
+        assert_eq!(
+            reply(&[(HEADER, 44, NEXT), (REPLY, 64, WRITE)], 0, &read),
+            (1, eio.to_vec())
+        );
+        // No room for a reply.
+        assert_eq!(reply(&[request, (REPLY, 8, WRITE)], 0, &read).0, 1);
+        assert_eq!(reply(&[(HEADER, 80, 0)], 0, &read).0, 1);
+        // Memory that the guest does not have, and descriptors that are none.
+        assert_eq!(reply(&[request, (0x100_0000, 64, WRITE)], 0, &read).0, 1);
+        assert_eq!(
+            reply(&[(0x100_0000, 80, NEXT), (REPLY, 64, WRITE)], 0, &read).0,
+            1
+        );
+        // An entry that is no request: the server does not look at it for ever.
+        assert_eq!(reply(&[request, (REPLY, 64, WRITE)], 99, &read).0, 0);
     }
 }

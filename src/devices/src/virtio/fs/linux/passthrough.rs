@@ -1574,7 +1574,7 @@ impl FileSystem for PassthroughFs {
         } else {
             r.read_to(&f, size as usize, offset)
         }?;
-        self.guest_wrote(inode, &f, offset + n as u64);
+        self.guest_wrote(inode, &f, offset.saturating_add(n as u64));
         Ok(n)
     }
 
@@ -2260,7 +2260,11 @@ impl FileSystem for PassthroughFs {
         };
         if res == 0 {
             let keep_size = mode as i32 & libc::FALLOC_FL_KEEP_SIZE != 0;
-            let end = if keep_size { 0 } else { offset + length };
+            let end = if keep_size {
+                0
+            } else {
+                offset.saturating_add(length)
+            };
             self.guest_wrote(inode, &file, end);
             Ok(())
         } else {
@@ -2341,14 +2345,14 @@ impl FileSystem for PassthroughFs {
                 &mut (offset_in as i64) as &mut _ as *mut _,
                 fd_out,
                 &mut (offset_out as i64) as &mut _ as *mut _,
-                len.try_into().unwrap(),
-                flags.try_into().unwrap(),
+                len.try_into().map_err(|_| einval())?,
+                flags.try_into().map_err(|_| einval())?,
             )
         };
         if res < 0 {
             Err(io::Error::last_os_error())
         } else {
-            self.guest_wrote(inode_out, &file_out, offset_out + res as u64);
+            self.guest_wrote(inode_out, &file_out, offset_out.saturating_add(res as u64));
             Ok(res as usize)
         }
     }

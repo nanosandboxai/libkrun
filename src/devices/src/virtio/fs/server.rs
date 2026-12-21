@@ -632,7 +632,8 @@ impl<F: FileSystem + Sync> Server<F> {
         };
 
         // Split the writer into 2 pieces: one for the `OutHeader` and the rest for the data.
-        let data_writer = ZCWriter(w.split_at(size_of::<OutHeader>()).unwrap());
+        let data = w.split_at(size_of::<OutHeader>());
+        let data_writer = ZCWriter(data.map_err(|_| Error::InvalidHeaderLength)?);
 
         match self.fs.read(
             Context::from(in_header),
@@ -1096,7 +1097,9 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         // Skip over enough bytes for the header.
-        let mut cursor = w.split_at(size_of::<OutHeader>()).unwrap();
+        let mut cursor = w
+            .split_at(size_of::<OutHeader>())
+            .map_err(|_| Error::InvalidHeaderLength)?;
 
         let res = if plus {
             self.fs.readdirplus(
@@ -1590,6 +1593,22 @@ fn reply_ok<T: ByteValued>(
     Ok(w.bytes_written())
 }
 
+/// The reply to a request that could not be handled at all, as far as there is room for it.
+/// Without one, the guest's program would take the empty buffer for a good answer.
+pub(super) fn reply_failed(mut r: Reader, w: Writer) -> usize {
+    let Ok(header) = r.read_obj::<InHeader>() else {
+        return 0;
+    };
+    if w.available_bytes() < size_of::<OutHeader>() {
+        return 0;
+    }
+    reply_error(eio(), header.unique, w).unwrap_or(0)
+}
+
+fn eio() -> io::Error {
+    linux_error(io::Error::from_raw_os_error(libc::EIO))
+}
+
 fn reply_error(e: io::Error, unique: u64, mut w: Writer) -> Result<usize> {
     let header = OutHeader {
         len: size_of::<OutHeader>() as u32,
@@ -1763,8 +1782,9 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
             .checked_sub(size_of::<ExtHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
 
-        let (current_extension_bytes, next_extension_bytes) =
-            remaining_bytes.split_at(extension_size);
+        let (current_extension_bytes, next_extension_bytes) = remaining_bytes
+            .split_at_checked(extension_size)
+            .ok_or(Error::InvalidHeaderLength)?;
 
         let ext_type = ExtType::try_from(extension_header.ext_type)
             .map_err(|_| Error::DecodeMessage(einval()))?;
@@ -1781,7 +1801,7 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
             ExtType::SupGroups => {
                 // We're not exposing this feature to the guest, so we shouldn't get
                 // any messages including this extension.
-                unimplemented!("Support for supplemental groups is not implemented");
+                return Err(Error::DecodeMessage(einval()));
             }
         }
 
@@ -1801,6 +1821,26 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extensions_of_a_wrong_size_are_an_error() {
+        let ext = |size: u32, ext_type: u32, rest: &[u8]| {
+            let mut b = [size.to_ne_bytes(), ext_type.to_ne_bytes()].concat();
+            b.extend_from_slice(rest);
+            b
+        };
+        let get = |b: &[u8]| get_extensions(FsOptions::SECURITY_CTX, 0, b);
+        // None, as from a guest without a security module.
+        assert!(get(&ext(8, 0, b"")).is_ok());
+        assert!(get(&ext(7, 0, b"")).is_err());
+        assert!(get(&ext(9, 0, b"")).is_err());
+        assert!(get(&ext(u32::MAX, 0, b"abc")).is_err());
+        assert!(get(&ext(8, 32, b"")).is_err());
+        assert!(get(&ext(8, 1, b"")).is_err());
+        assert!(get(b"abc").is_err() && get(b"").is_err());
+        let all = FsOptions::SECURITY_CTX;
+        assert!(get_extensions(all, 9, &ext(8, 0, b"")).is_err());
+    }
 
     #[test]
     fn only_plain_names_are_entries() {
