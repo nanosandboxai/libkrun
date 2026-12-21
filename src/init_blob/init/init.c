@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1604,6 +1605,92 @@ static void scrub_workload_env(void)
     unsetenv("NANOSB_ENV_FILE");
 }
 
+/* ── Next-mode: activity-monitoring audit relay ─────────────────────────── */
+
+/*
+ * Parse KRUN_MONITOR ("<path>[:<port>]", default port 1025) and start the
+ * guest audit relay (`<path> monitor <port> <ready-fd>`, nanosandbox
+ * activity-monitoring design §6.7) as root, before the exec agent and the
+ * workload exist. The relay dials the host on vsock <port>; the host accepts
+ * exactly one relay connection per boot. It then registers as the audit
+ * daemon, loads and locks the rules, and writes one byte to <ready-fd>.
+ *
+ * Init waits for that byte (at most 10 s) so no workload process runs before
+ * the host has the relay's stream and audit is locked: nothing in the guest
+ * can be first on the port. Init never respawns the relay: its death is
+ * reported by the host as sensor.dead. Returns 0 on success/no-op, -1 on
+ * spawn failure (non-fatal: the host reports the missing sensor).
+ */
+static int spawn_monitor_relay(void)
+{
+    const char *spec = getenv("KRUN_MONITOR");
+    char path[PATH_MAX];
+    const char *port = "1025";
+    char *colon;
+    char fdarg[16];
+    int pipefd[2];
+    pid_t pid;
+    int devnull;
+
+    if (!spec || *spec == '\0') {
+        return 0;
+    }
+    if (strlen(spec) >= sizeof(path)) {
+        printf("Warning: KRUN_MONITOR too long (ignored)\n");
+        unsetenv("KRUN_MONITOR");
+        return -1;
+    }
+    strncpy(path, spec, sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+    unsetenv("KRUN_MONITOR");
+
+    colon = strrchr(path, ':');
+    if (colon) {
+        *colon = '\0';
+        port = colon + 1;
+    }
+
+    if (pipe(pipefd) < 0) {
+        printf("Warning: audit relay pipe failed: %s\n", strerror(errno));
+        return -1;
+    }
+
+    pid = fork();
+    if (pid < 0) {
+        printf("Warning: audit relay fork failed: %s\n", strerror(errno));
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        setsid();
+        devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        }
+        snprintf(fdarg, sizeof(fdarg), "%d", pipefd[1]);
+        execl(path, path, "monitor", port, fdarg, (char *)NULL);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    {
+        struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN };
+        char c;
+        if (poll(&pfd, 1, 10000) <= 0 || read(pipefd[0], &c, 1) != 1) {
+            printf("Warning: audit relay not ready (continuing)\n");
+        }
+    }
+    close(pipefd[0]);
+    return 0;
+}
+
 /* ── Next-mode: background workload exec agent ─────────────────────────── */
 
 /*
@@ -1983,6 +2070,10 @@ int main(int argc, char **argv)
         if (next_mode && strcmp(next_mode, "1") == 0) {
             if (mount_extra_virtiofs() < 0) {
                 printf("Warning: extra virtiofs mounts failed (continuing)\n");
+            }
+            /* Before the env file: the relay never inherits workload secrets. */
+            if (spawn_monitor_relay() < 0) {
+                printf("Warning: audit relay launch failed (continuing)\n");
             }
             if (load_env_file() < 0) {
                 printf("Warning: env file load failed (continuing)\n");
