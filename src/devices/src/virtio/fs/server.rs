@@ -1623,8 +1623,9 @@ fn reply_error(e: io::Error, unique: u64, mut w: Writer) -> Result<usize> {
     Ok(w.bytes_written())
 }
 
-/// The longest name, as on Linux and macOS.
-const NAME_MAX: usize = 255;
+/// The longest name that a guest's kernel sends (`FUSE_NAME_MAX`). What fits is up to the
+/// host's file system: APFS takes 255 characters, which can be more than 255 bytes.
+const NAME_MAX: usize = 1024;
 
 /// The name of an entry in a folder, if it is a plain name of a length that file systems
 /// take, or the error for the guest.
@@ -1869,8 +1870,8 @@ mod tests {
         }
         assert!(entry_name(b"no end").is_err());
         let long = |n: usize| [vec![b'x'; n], vec![0]].concat();
-        assert!(entry_name(&long(255)).unwrap().is_ok());
-        let e = entry_name(&long(256)).unwrap().unwrap_err();
+        assert!(entry_name(&long(1024)).unwrap().is_ok());
+        let e = entry_name(&long(1025)).unwrap().unwrap_err();
         assert_eq!(e.raw_os_error(), Some(36));
     }
 }

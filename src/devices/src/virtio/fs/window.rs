@@ -35,7 +35,7 @@ mod tests {
             (0, W + P),
             (1, P),
             (0, P - 1),
-            // offset + len does not fit.
+            // The end of a mapping is a number, too.
             (u64::MAX - P + 1, 2 * P),
             (P, u64::MAX - P + 1),
             (u64::MAX, u64::MAX),

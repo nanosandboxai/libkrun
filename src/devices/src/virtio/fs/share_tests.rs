@@ -76,7 +76,7 @@ fn a_link_is_not_followed() {
     let before = mode("f");
     let (dir, file) = (s.lookup("dir"), s.lookup("file"));
 
-    // A link as the folder.
+    // A link is no folder: nothing is found, made or removed below it.
     let ext = Extensions::default;
     assert!(s.fs.lookup(ctx(), dir, c"f").is_err());
     let made =
@@ -96,7 +96,7 @@ fn a_link_is_not_followed() {
     assert!(s.fs.rename(ctx(), root, c"own", dir, c"g", 0).is_err());
     assert!(s.fs.rename(ctx(), dir, c"f", root, c"h", 0).is_err());
 
-    // A link as the file.
+    // Nor is it opened or truncated as the file it leads to.
     for flags in [RDONLY, WRONLY, WRONLY | 0o1000] {
         assert!(s.fs.open(ctx(), file, false, flags).is_err(), "{flags:o}");
     }
@@ -196,6 +196,26 @@ fn a_name_is_the_bytes_that_were_sent() {
     let n = std::fs::read_dir(&s.dir).unwrap().count();
     assert_eq!(n, if made.0 { 2 } else { 0 });
     assert!(make(c"a\u{fffd}").is_ok());
+}
+
+/// A name of 255 letters can take more bytes, and is good if the host has it.
+#[test]
+fn a_long_name_is_up_to_the_host() {
+    let s = Share::new("long");
+    let letters = |n| CString::new("\u{431}".repeat(n)).unwrap();
+    for n in [127, 128, 255, 256] {
+        let name = letters(n);
+        let made = std::fs::write(s.dir.join(name.to_str().unwrap()), "text");
+        let found = s.fs.lookup(ctx(), fuse::ROOT_ID, &name);
+        match made {
+            Ok(()) => {
+                let inode = found.map_err(|e| e.to_string()).ok().unwrap().inode;
+                s.fs.open(ctx(), inode, false, RDONLY).unwrap();
+            }
+            Err(_) => assert_eq!(found.err().unwrap().raw_os_error(), Some(36)),
+        }
+        assert!(n > 128 || cfg!(target_os = "linux") || s.dir.read_dir().unwrap().count() > 0);
+    }
 }
 
 /// The host moves a file or a folder out of the share, and later the share itself.
