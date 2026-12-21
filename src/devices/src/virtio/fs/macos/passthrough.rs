@@ -33,6 +33,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
+use super::super::stale::{Stale, Version};
 
 const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
 const SECURITY_CAPABILITY: &[u8] = b"security.capability\0";
@@ -56,6 +57,7 @@ struct InodeData {
     dev: i32,
     refcount: AtomicU64,
     unlinked_fd: AtomicI64,
+    stale: Stale,
 }
 
 enum InodeHandle {
@@ -443,6 +445,14 @@ fn fstat(
         }
     } else {
         Err(linux_error(io::Error::last_os_error()))
+    }
+}
+
+fn version(st: &bindings::stat64) -> Version {
+    Version {
+        size: st.st_size,
+        mtime: st.st_mtime,
+        mtime_nsec: st.st_mtime_nsec,
     }
 }
 
@@ -861,6 +871,26 @@ impl PassthroughFs {
         Ok(())
     }
 
+    /// The host changed the file since the guest was told its size (`Stale`). A file that
+    /// is gone did not get this far.
+    fn check_stale(&self, ctx: &Context, inode: Inode, file: &File) -> io::Result<()> {
+        let mut st = MaybeUninit::<bindings::stat64>::zeroed();
+        // Safe because the kernel only writes to `st`, and we check the return value. Not
+        // `fstat()`: this needs no owner or mode, which that reads from an xattr.
+        if unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) } < 0 {
+            return Err(linux_error(io::Error::last_os_error()));
+        }
+        let st = unsafe { st.assume_init() };
+        if st.st_mode & libc::S_IFMT == libc::S_IFREG {
+            if let Some(data) = self.inodes.read().unwrap().get(&inode) {
+                if data.stale.send_back(ctx.pid as u32, false, version(&st)) {
+                    return Err(io::Error::from_raw_os_error(bindings::LINUX_ESTALE));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn do_open(
         &self,
         ctx: &Context,
@@ -870,7 +900,11 @@ impl PassthroughFs {
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
         let flags = self.parse_open_flags(flags as i32);
 
-        let file = RwLock::new(self.open_inode(inode, flags)?);
+        let file = self.open_inode(inode, flags)?;
+        if flags & libc::O_TRUNC == 0 {
+            self.check_stale(ctx, inode, &file)?;
+        }
+        let file = RwLock::new(file);
 
         // If O_TRUNC and kill_priv (OPEN_KILL_SUIDGID), clear security.capability and suid/sgid
         if (flags & libc::O_TRUNC) != 0 && kill_priv {
@@ -943,6 +977,10 @@ impl PassthroughFs {
             InodeHandle::Path(c_path) => lstat(ctx, self.cfg.semantics, &c_path, false)?,
             InodeHandle::Fd(fd) => fstat(ctx, self.cfg.semantics, fd, false)?,
         };
+
+        if let Some(data) = self.inodes.read().unwrap().get(&inode) {
+            data.stale.told(version(&st));
+        }
 
         Ok((st, self.cfg.attr_timeout))
     }
@@ -1383,6 +1421,7 @@ impl FileSystem for PassthroughFs {
                 dev: st.st_dev,
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
+                stale: Stale::default(),
             }),
         );
 
@@ -1476,11 +1515,16 @@ impl FileSystem for PassthroughFs {
                     dev: st.st_dev,
                     refcount: AtomicU64::new(1),
                     unlinked_fd: AtomicI64::new(-1),
+                    stale: Stale::default(),
                 }),
             );
 
             inode
         };
+
+        if let Some(data) = self.inodes.read().unwrap().get(&inode) {
+            data.stale.told(version(&st));
+        }
 
         Ok(Entry {
             inode,
@@ -1777,6 +1821,10 @@ impl FileSystem for PassthroughFs {
             .filter(|hd| hd.inode == inode)
             .cloned()
             .ok_or_else(ebadf)?;
+
+        if let Some(inode_data) = self.inodes.read().unwrap().get(&inode) {
+            inode_data.stale.guest_writes();
+        }
 
         let f = data.file.read().unwrap();
         // macOS ignores `O_APPEND` for positioned writes, so the writeback of a shared

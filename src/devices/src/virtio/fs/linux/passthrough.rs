@@ -27,7 +27,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::stale::Stale;
+use super::super::stale::{Stale, Version};
 
 const CURRENT_DIR_CSTR: &[u8] = b".\0";
 const PARENT_DIR_CSTR: &[u8] = b"..\0";
@@ -172,6 +172,14 @@ fn ebadf() -> io::Error {
 
 fn einval() -> io::Error {
     io::Error::from_raw_os_error(libc::EINVAL)
+}
+
+fn version(st: &libc::stat64) -> Version {
+    Version {
+        size: st.st_size,
+        mtime: st.st_mtime,
+        mtime_nsec: st.st_mtime_nsec,
+    }
 }
 
 fn stat(f: &File) -> io::Result<libc::stat64> {
@@ -700,8 +708,15 @@ impl PassthroughFs {
         Ok(())
     }
 
+    fn guest_writes(&self, inode: Inode) {
+        if let Some(data) = self.inodes.read().unwrap().get(&inode) {
+            data.stale.guest_writes();
+        }
+    }
+
     /// The descriptor of an inode still opens a file that the host removed or renamed
     /// another one over. The guest would read the old content, and lose what it writes.
+    /// And one that it changed is opened with the size the guest remembers (`Stale`).
     fn check_stale(&self, ctx: Context, inode: Inode) -> io::Result<()> {
         let data = self
             .inodes
@@ -712,7 +727,9 @@ impl PassthroughFs {
             .ok_or_else(ebadf)?;
         let st = stat(&data.file)?;
         if st.st_mode & libc::S_IFMT == libc::S_IFREG
-            && data.stale.send_back(ctx.pid as u32, st.st_nlink == 0)
+            && data
+                .stale
+                .send_back(ctx.pid as u32, st.st_nlink == 0, version(&st))
         {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
@@ -813,6 +830,7 @@ impl PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let st = stat(&data.file)?;
+        data.stale.told(version(&st));
 
         Ok((st, self.cfg.attr_timeout))
     }
@@ -1066,6 +1084,10 @@ impl FileSystem for PassthroughFs {
 
             inode
         };
+
+        if let Some(data) = self.inodes.read().unwrap().get(&inode) {
+            data.stale.told(version(&st));
+        }
 
         debug!("lookup: {}, inode: {:?}", name.to_str().unwrap(), inode);
 
@@ -1332,6 +1354,8 @@ impl FileSystem for PassthroughFs {
             .filter(|hd| hd.inode == inode)
             .cloned()
             .ok_or_else(ebadf)?;
+
+        self.guest_writes(inode);
 
         let append = flags & libc::O_APPEND as u32 != 0 && !delayed_write;
         if data.append_only && !append {
@@ -2442,5 +2466,26 @@ mod tests {
         std::fs::remove_file(s.dir.join("f")).unwrap();
         assert_eq!(s.read(inode).unwrap(), "text");
         assert_eq!(s.lookup("g"), inode);
+    }
+
+    #[test]
+    fn a_file_the_host_changed_is_looked_up_again_before_an_open() {
+        let s = Share::new("changed");
+        let f = s.dir.join("f");
+        std::fs::write(&f, "short").unwrap();
+        let inode = s.lookup("f");
+        assert_eq!(s.read(inode).unwrap(), "short");
+        std::fs::write(&f, "a longer text").unwrap();
+        assert!(is_stale(s.read(inode)));
+        assert_eq!(s.lookup("f"), inode);
+        assert_eq!(s.read(inode).unwrap(), "a longer text");
+        // An attribute reply tells the guest as well.
+        std::fs::write(&f, "short").unwrap();
+        s.fs.getattr(ctx(), inode, None).unwrap();
+        assert_eq!(s.read(inode).unwrap(), "short");
+        // A mount point is not looked up: the guest comes back, and gets the file.
+        std::fs::write(&f, "once more").unwrap();
+        assert!(is_stale(s.read(inode)));
+        assert_eq!(s.read(inode).unwrap(), "once more");
     }
 }
