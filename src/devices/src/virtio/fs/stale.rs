@@ -15,9 +15,12 @@ const MAX_SENT_BACK: usize = 1024;
 /// another inode, and the host may have changed that one too by then, so there is one
 /// note for each thread and not for each inode.
 ///
-/// A request belongs to the retry if it is for an inode that was looked up after the
-/// note, or for the one of the note, or for a folder above that: what the guest cannot
-/// look up is where a path starts. Anything else is another system call.
+/// A request belongs to the retry if a lookup has led to its inode since the note was
+/// written, as the retry looks up every name there is; or if the note is for that same
+/// inode, which has no name to look up then: a mount point, `.`, or `/proc/self/fd/3`.
+/// For a request that is not an open, a folder above that inode will do, as a path can
+/// start there. Anything else is another system call. Other replies than those to a
+/// lookup prove nothing: the guest may still go by a name that leads elsewhere by now.
 ///
 /// An open is the last request of its system call, so it uses the note up, whatever it
 /// finds. Other requests can be followed by more of the same call, so they leave the note
@@ -28,7 +31,9 @@ pub(super) struct SentBack(Mutex<HashMap<u32, Note>>);
 #[derive(Debug)]
 struct Note {
     at: Instant,
-    /// The inode, and the folders above it.
+    /// What the request was for, unless that was a name.
+    inode: Option<u64>,
+    /// The inode, or the folder of the name, and the folders above it.
     path: Vec<u64>,
 }
 
@@ -38,9 +43,18 @@ pub(super) struct Request {
     /// The thread.
     pub(super) pid: u32,
     pub(super) inode: u64,
-    /// When the guest looked the inode up last.
+    /// When a lookup led the guest to the inode last.
     pub(super) looked_up: Option<Instant>,
-    pub(super) open: bool,
+    pub(super) kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Open,
+    /// A name that is not in the folder `inode`.
+    Lookup,
+    /// Anything else for an inode.
+    Other,
 }
 
 /// What to do with a request, given what the guest knows.
@@ -78,14 +92,19 @@ impl SentBack {
         let pid = request.pid;
         let mut notes = self.0.lock().unwrap();
         let recent = |n: &Note| now.saturating_duration_since(n.at) < RETRY_WITHIN;
+        let open = request.kind == Kind::Open;
         let retry = notes.get(&pid).is_some_and(|n| {
             let again = request.looked_up.is_some_and(|at| at >= n.at);
-            recent(n) && (again || n.path.contains(&request.inode))
+            let same = match open {
+                true => n.inode == Some(request.inode),
+                false => n.path.contains(&request.inode),
+            };
+            recent(n) && (again || same)
         });
+        if open {
+            notes.remove(&pid);
+        }
         if retry {
-            if request.open {
-                notes.remove(&pid);
-            }
             return Answer::ServeRetry;
         }
         // Thread 0 is the guest's kernel itself, or a thread it has no number for: many
@@ -102,6 +121,7 @@ impl SentBack {
         }
         let note = Note {
             at: now,
+            inode: (request.kind != Kind::Lookup).then_some(request.inode),
             path: path(),
         };
         notes.insert(pid, note);
@@ -134,7 +154,7 @@ struct State {
     version: Option<Version>,
     /// The names the guest's kernel may still follow to this inode without asking.
     names: Vec<Name>,
-    /// When the guest looked the inode up last, by any name.
+    /// When a lookup led here last. Not the time of a name, which other requests set too.
     looked_up: Option<Instant>,
 }
 
@@ -173,7 +193,6 @@ impl Told {
         // The others only while they matter to `names()`; one that is alone stays, so that
         // `Names` knows it for as long as the guest may have it.
         let mut dropped = Vec::new();
-        state.looked_up = Some(Instant::now());
         state.names.retain(|n| {
             let same = n.parent == parent && n.name.as_c_str() == name;
             let old = n.at.elapsed() > KEEP_OTHER_NAMES;
@@ -199,6 +218,11 @@ impl Told {
         state
             .names
             .retain(|n| n.parent != parent || n.name.as_c_str() != name);
+    }
+
+    /// A lookup led here.
+    pub(super) fn found(&self) {
+        self.0.lock().unwrap().looked_up = Some(Instant::now());
     }
 
     pub(super) fn looked_up(&self) -> Option<Instant> {
@@ -290,7 +314,7 @@ mod tests {
             pid,
             inode,
             looked_up: at,
-            open: true,
+            kind: Kind::Open,
         }
     }
 
@@ -331,24 +355,34 @@ mod tests {
         let sent = SentBack::default();
         let start = Instant::now();
         let before = Some(start - MS);
-        let ask = |inode, at, open, n| {
+        let ask = |inode, at, kind, n| {
             let request = Request {
-                open,
+                kind,
                 ..request(1, inode, at)
             };
             answer(&sent, request, true, start + n * MS)
         };
+        use Kind::{Lookup, Open, Other};
         // chmod of one file and of the next: each gets its own ESTALE.
-        assert_eq!(ask(3, before, false, 0), SendBack);
-        assert_eq!(ask(4, before, false, 1), SendBack);
-        assert_eq!(ask(5, before, true, 2), SendBack);
+        assert_eq!(ask(3, before, Other, 0), SendBack);
+        assert_eq!(ask(4, before, Other, 1), SendBack);
+        assert_eq!(ask(5, before, Open, 2), SendBack);
         // The retry fails in the folder where its path starts, more than once.
-        assert_eq!(ask(2, None, false, 3), ServeRetry);
-        assert_eq!(ask(2, None, false, 4), ServeRetry);
-        // Only an open uses the note up.
-        assert_eq!(ask(5, before, false, 5), ServeRetry);
-        assert_eq!(ask(5, before, true, 6), ServeRetry);
-        assert_eq!(ask(5, before, true, 7), SendBack);
+        assert_eq!(ask(2, None, Lookup, 3), ServeRetry);
+        assert_eq!(ask(2, None, Lookup, 4), ServeRetry);
+        // Only an open uses the note up, also one that it is not for.
+        assert_eq!(ask(5, before, Other, 5), ServeRetry);
+        assert_eq!(ask(5, before, Open, 6), ServeRetry);
+        assert_eq!(ask(5, before, Open, 7), SendBack);
+        assert_eq!(
+            answer(&sent, request(1, 6, before), false, start + 8 * MS),
+            Serve
+        );
+        assert_eq!(ask(5, before, Open, 9), SendBack);
+        // An open of the folder itself is not the retry of a name in it.
+        assert_eq!(ask(5, before, Open, 10), ServeRetry);
+        assert_eq!(ask(2, None, Lookup, 11), SendBack);
+        assert_eq!(ask(2, None, Open, 12), SendBack);
     }
 
     #[test]

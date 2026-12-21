@@ -33,7 +33,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::stale::{Answer, Names, Request, SentBack, Told, Version};
+use super::super::stale::{Answer, Kind, Names, Request, SentBack, Told, Version};
 
 const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
 const SECURITY_CAPABILITY: &[u8] = b"security.capability\0";
@@ -1026,6 +1026,15 @@ impl PassthroughFs {
         }
     }
 
+    /// The entry of a name, for the reply to a request that is not a lookup.
+    fn entry(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+        let entry = self.find(ctx, parent, name)?;
+        if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
+            data.told.attributes(version(&entry.attr));
+        }
+        Ok(entry)
+    }
+
     /// The guest renamed a file or folder: it is where the guest's kernel has it.
     fn renamed(&self, ctx: Context, old: (Inode, &CStr), new: (Inode, &CStr)) -> io::Result<()> {
         let entry = self.find(ctx, new.0, new.1)?;
@@ -1063,13 +1072,13 @@ impl PassthroughFs {
     }
 
     /// How to answer a request for `inode` when what the guest knows is `stale`.
-    fn answer(&self, ctx: &Context, inode: Inode, stale: bool, open: bool) -> Answer {
+    fn answer(&self, ctx: &Context, inode: Inode, stale: bool, kind: Kind) -> Answer {
         let data = self.inodes.read().unwrap().get(&inode).cloned();
         let request = Request {
             pid: ctx.pid as u32,
             inode,
             looked_up: data.and_then(|d| d.told.looked_up()),
-            open,
+            kind,
         };
         let path = || {
             let mut path = Vec::new();
@@ -1176,7 +1185,7 @@ impl PassthroughFs {
             stale = res < 0
                 || (st.st_mode & libc::S_IFMT == libc::S_IFREG && data.told.changed(version(&st)));
         }
-        Ok(self.answer(ctx, inode, stale, true))
+        Ok(self.answer(ctx, inode, stale, Kind::Open))
     }
 
     fn do_open(
@@ -1198,7 +1207,7 @@ impl PassthroughFs {
             // Gone since the check.
             Err(e) if e.raw_os_error() == Some(bindings::LINUX_ENOENT) => {
                 if answer == Answer::Serve
-                    && self.answer(ctx, inode, true, true) == Answer::SendBack
+                    && self.answer(ctx, inode, true, Kind::Open) == Answer::SendBack
                 {
                     return Err(stale());
                 }
@@ -1448,7 +1457,7 @@ impl PassthroughFs {
             }
 
             unsafe { libc::close(fd) };
-            self.lookup(ctx, parent, name)
+            self.entry(ctx, parent, name)
         }
     }
 
@@ -1487,7 +1496,7 @@ impl PassthroughFs {
             let ihandle = InodeHandle::Path(c_path);
             set_secctx(&ihandle, secctx, false)?
         };
-        self.lookup(ctx, parent, name)
+        self.entry(ctx, parent, name)
     }
 
     fn parse_open_flags(&self, flags: i32) -> i32 {
@@ -1691,7 +1700,7 @@ impl FileSystem for PassthroughFs {
     /// up again and repeats the system call, instead of failing until its entry times out.
     fn inode_error(&self, ctx: Context, inode: Inode, e: io::Error) -> io::Error {
         let gone = e.raw_os_error() == Some(bindings::LINUX_ENOENT);
-        match gone && self.answer(&ctx, inode, true, false) == Answer::SendBack {
+        match gone && self.answer(&ctx, inode, true, Kind::Other) == Answer::SendBack {
             true => io::Error::from_raw_os_error(bindings::LINUX_ESTALE),
             false => e,
         }
@@ -1798,7 +1807,7 @@ impl FileSystem for PassthroughFs {
                 if e.raw_os_error() == Some(bindings::LINUX_ENOENT)
                     && self.moved(parent)
                     && !self.forget_name(parent, name)
-                    && self.answer(&ctx, parent, true, false) == Answer::SendBack =>
+                    && self.answer(&ctx, parent, true, Kind::Lookup) == Answer::SendBack =>
             {
                 return Err(io::Error::from_raw_os_error(bindings::LINUX_ESTALE));
             }
@@ -1806,6 +1815,7 @@ impl FileSystem for PassthroughFs {
         };
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
             data.told.attributes(version(&entry.attr));
+            data.told.found();
         }
         Ok(entry)
     }
@@ -1878,7 +1888,7 @@ impl FileSystem for PassthroughFs {
                     Some(mode & !umask),
                 )?;
             }
-            self.lookup(ctx, parent, name)
+            self.entry(ctx, parent, name)
         } else {
             Err(linux_error(io::Error::last_os_error()))
         }
@@ -1923,7 +1933,7 @@ impl FileSystem for PassthroughFs {
             // interior '\0' bytes. We trust the kernel to provide us with properly formatted data
             // so we'll just skip the checks here.
             let name = unsafe { CStr::from_bytes_with_nul_unchecked(dir_entry.name) };
-            let entry = self.lookup(ctx, inode, name)?;
+            let entry = self.entry(ctx, inode, name)?;
 
             add_entry(dir_entry, entry)
         })
@@ -2022,7 +2032,7 @@ impl FileSystem for PassthroughFs {
         // Safe because we just opened this fd.
         let file = RwLock::new(unsafe { File::from_raw_fd(fd) });
 
-        let entry = self.lookup(ctx, parent, name)?;
+        let entry = self.entry(ctx, parent, name)?;
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
@@ -2498,7 +2508,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
         if res == 0 {
-            self.lookup(ctx, newparent, newname)
+            self.entry(ctx, newparent, newname)
         } else {
             Err(linux_error(io::Error::last_os_error()))
         }
@@ -2524,7 +2534,7 @@ impl FileSystem for PassthroughFs {
                 set_secctx(&ihandle, secctx, true)?
             };
 
-            let mut entry = self.lookup(ctx, parent, name)?;
+            let mut entry = self.entry(ctx, parent, name)?;
             if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
                 let mode = libc::S_IFLNK | 0o777;
                 set_stat(

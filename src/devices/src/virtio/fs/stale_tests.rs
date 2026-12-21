@@ -598,3 +598,65 @@ fn the_note_is_for_its_own_call_only() {
         assert!(is_stale(s.read(f3)));
     }
 }
+
+/// Opens whose retry has no name to look up: a file or folder that is mounted elsewhere
+/// in the guest, `.`, `/proc/self/fd/3`. The kernel only sends the open again.
+#[test]
+fn an_open_without_a_name_is_served_the_second_time() {
+    let (s, dir, f) = replaced_folder("no-name");
+    std::fs::write(s.dir.join("one"), "old").unwrap();
+    let one = s.lookup("one");
+    std::fs::write(s.dir.join("one"), "longer now").unwrap();
+    for _ in 0..2 {
+        assert!(is_stale(s.read(one)));
+        assert_eq!(s.read(one).unwrap(), "longer now");
+        assert!(is_stale(s.read(f)));
+        assert_eq!(s.read(f).unwrap(), "old");
+        assert_eq!(errno(s.fs.opendir(ctx(), dir, 0)), ESTALE);
+        assert_eq!(errno(s.fs.opendir(ctx(), dir, 0)), 0);
+    }
+}
+
+/// What tells the guest about an inode without a lookup does not make the name good by
+/// which it opens it next.
+#[test]
+fn only_a_lookup_proves_a_name() {
+    let s = Share::new("proof");
+    for name in ["a", "b", "f"] {
+        std::fs::write(s.dir.join(name), "old").unwrap();
+    }
+    let (a, b, f) = (s.lookup("a"), s.lookup("b"), s.lookup("f"));
+    let handle = s.fs.open(ctx(), f, false, 0).unwrap().0.unwrap();
+    let change = |name: &str, text: &str| std::fs::write(s.dir.join(name), text).unwrap();
+    // The thread's note, from another file.
+    change("a", "changed a");
+    let note = || assert!(is_stale(s.read(a)));
+
+    // Not looked up at all since.
+    note();
+    change("b", "changed b");
+    assert!(is_stale(s.read(b)));
+    s.lookup("b");
+    assert_eq!(s.read(b).unwrap(), "changed b");
+
+    // fstat of the file that is open, but moved to a backup.
+    note();
+    std::fs::rename(s.dir.join("f"), s.dir.join("f~")).unwrap();
+    change("f", "new");
+    s.fs.getattr(ctx(), f, Some(handle)).unwrap();
+    assert!(is_stale(s.read(f)));
+    assert_eq!(s.read(f).unwrap(), "old");
+
+    // The guest's own rename, link and listing.
+    note();
+    change("b", "changed b again");
+    s.fs.rename(ctx(), fuse::ROOT_ID, c"b", fuse::ROOT_ID, c"c", 0)
+        .unwrap();
+    assert!(is_stale(s.read(b)));
+    assert_eq!(s.read(b).unwrap(), "changed b again");
+    note();
+    change("c", "and again b");
+    s.fs.link(ctx(), b, fuse::ROOT_ID, c"d").unwrap();
+    change("c", "and once again b");
+    assert!(is_stale(s.read(b)));
+}
