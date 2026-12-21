@@ -961,10 +961,21 @@ impl PassthroughFs {
     fn renamed(&self, ctx: Context, old: (Inode, &CStr), new: (Inode, &CStr)) -> io::Result<()> {
         let entry = self.find(ctx, new.0, new.1)?;
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.told.renamed_from(old.0, old.1);
+            data.told.forget_name(old.0, old.1);
         }
         self.forget(ctx, entry.inode, 1);
         Ok(())
+    }
+
+    /// Whether the guest was led somewhere by this name before; then forget it. A search
+    /// through all inodes, but only for a name that is gone from a folder that was moved.
+    fn forget_name(&self, parent: Inode, name: &CStr) -> bool {
+        let inodes = self.inodes.read().unwrap();
+        let found: Vec<_> = inodes
+            .values()
+            .filter(|data| data.told.forget_name(parent, name))
+            .collect();
+        !found.is_empty()
     }
 
     /// Whether the host moved the inode, or a folder above it, away from a name that the
@@ -973,8 +984,8 @@ impl PassthroughFs {
     /// until the name times out.
     fn moved(&self, inode: Inode) -> bool {
         let mut todo = vec![inode];
-        // Names of names, but no more than a path has parts: folders do not nest in
-        // themselves, except in what the guest was told at different times.
+        // At most 256 steps; what is further up than that is not checked. Folders do not
+        // nest in themselves, except in what the guest was told at different times.
         for _ in 0..256 {
             let Some(inode) = todo.pop() else {
                 return false;
@@ -1007,18 +1018,24 @@ impl PassthroughFs {
         (st.st_ino, st.st_dev) == (data.ino, data.dev)
     }
 
-    /// The regular file that has one of the names the guest looked this inode up by.
+    /// Open the regular file that has the name now by which the guest looked this inode
+    /// up. Only if there is just one such name: with several, the guest may mean another
+    /// file. And not to empty it, as that would be a file the guest has not seen.
     fn open_by_name(&self, inode: Inode, flags: i32) -> Option<File> {
+        if flags & libc::O_TRUNC != 0 {
+            return None;
+        }
         let data = self.inodes.read().unwrap().get(&inode).cloned()?;
         let names = data.told.names(self.cfg.entry_timeout);
-        names.into_iter().rev().find_map(|(parent, name)| {
-            let c_path = self.name_to_path(parent, &name).ok()?;
-            let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-            // Safe because we check the return value, and own the descriptor.
-            let fd = unsafe { libc::open(c_path.as_ptr(), flags & !libc::O_CREAT) };
-            let file = (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })?;
-            file.metadata().ok()?.is_file().then_some(file)
-        })
+        let [(parent, name)] = names.as_slice() else {
+            return None;
+        };
+        let c_path = self.name_to_path(*parent, name).ok()?;
+        let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        // Safe because we check the return value, and own the descriptor.
+        let fd = unsafe { libc::open(c_path.as_ptr(), flags & !libc::O_CREAT) };
+        let file = (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })?;
+        file.metadata().ok()?.is_file().then_some(file)
     }
 
     /// Before an open, which must not truncate the wrong file: is what the guest knows
@@ -1048,7 +1065,7 @@ impl PassthroughFs {
             stale = res < 0
                 || (st.st_mode & libc::S_IFMT == libc::S_IFREG && data.told.changed(version(&st)));
         }
-        Ok(self.sent_back.answer(ctx.pid as u32, stale))
+        Ok(self.sent_back.open(ctx.pid as u32, stale))
     }
 
     fn do_open(
@@ -1070,7 +1087,7 @@ impl PassthroughFs {
             // Gone since the check.
             Err(e) if e.raw_os_error() == Some(bindings::LINUX_ENOENT) => {
                 if answer == Answer::Serve
-                    && self.sent_back.answer(ctx.pid as u32, true) == Answer::SendBack
+                    && self.sent_back.open(ctx.pid as u32, true) == Answer::SendBack
                 {
                     return Err(stale());
                 }
@@ -1551,6 +1568,17 @@ impl FileSystem for PassthroughFs {
     type Inode = Inode;
     type Handle = Handle;
 
+    /// "No such file" means that the host removed the file, or renamed another one over
+    /// it, since the guest looked it up. ESTALE says so: the guest's kernel looks the name
+    /// up again and repeats the system call, instead of failing until its entry times out.
+    fn inode_error(&self, ctx: Context, e: io::Error) -> io::Error {
+        let gone = e.raw_os_error() == Some(bindings::LINUX_ENOENT);
+        match gone && self.sent_back.other(ctx.pid as u32, true) == Answer::SendBack {
+            true => io::Error::from_raw_os_error(bindings::LINUX_ESTALE),
+            false => e,
+        }
+    }
+
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
         let root = CString::new(self.cfg.root_dir.as_str()).expect("CString::new failed");
 
@@ -1642,14 +1670,18 @@ impl FileSystem for PassthroughFs {
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
         let entry = match self.find(ctx, parent, name) {
-            Err(e) if e.raw_os_error() == Some(bindings::LINUX_ENOENT) && self.moved(parent) => {
-                // Not in the folder that the guest knows, which is no longer the one of
-                // that name.
-                let back = self.sent_back.answer(ctx.pid as u32, true) == Answer::SendBack;
-                return Err(match back {
-                    true => io::Error::from_raw_os_error(bindings::LINUX_ESTALE),
-                    false => e,
-                });
+            // Not in the folder that the guest knows, which is no longer the one of that
+            // name. The guest's kernel asks twice within one try for a name it has had: to
+            // check it, and, as that fails, to find it anew. The first gets the plain
+            // answer, or the ESTALE would be lost on the check, and the second be taken for
+            // the retry.
+            Err(e)
+                if e.raw_os_error() == Some(bindings::LINUX_ENOENT)
+                    && self.moved(parent)
+                    && !self.forget_name(parent, name)
+                    && self.sent_back.other(ctx.pid as u32, true) == Answer::SendBack =>
+            {
+                return Err(io::Error::from_raw_os_error(bindings::LINUX_ESTALE));
             }
             r => r?,
         };
@@ -2289,9 +2321,11 @@ impl FileSystem for PassthroughFs {
                 }
             }
 
-            self.renamed(ctx, (olddir, oldname), (newdir, newname))?;
+            // The rename happened; what follows is only what we know of the names, and the
+            // host may have changed them again.
+            let _ = self.renamed(ctx, (olddir, oldname), (newdir, newname));
             if ((flags as i32) & bindings::LINUX_RENAME_EXCHANGE) != 0 {
-                self.renamed(ctx, (newdir, newname), (olddir, oldname))?;
+                let _ = self.renamed(ctx, (newdir, newname), (olddir, oldname));
             }
 
             Ok(())
@@ -3036,3 +3070,7 @@ impl FileSystem for PassthroughFs {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../stale_tests.rs"]
+mod stale_tests;

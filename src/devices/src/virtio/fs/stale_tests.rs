@@ -1,0 +1,342 @@
+//! What an open, and a name that is not found, must do when the host changed, moved
+//! or removed files meanwhile (`Stale`): the same on Linux and macOS, against the
+//! server's own functions. Each test plays the guest's kernel.
+
+use std::ffi::CString;
+use std::io;
+use std::sync::Arc;
+
+use super::*;
+
+const ENOENT: i32 = 2;
+const ESTALE: i32 = 116;
+
+/// A share of a new folder, as the guest's kernel would use it.
+struct Share {
+    dir: std::path::PathBuf,
+    fs: PassthroughFs,
+}
+
+impl Share {
+    fn new(name: &str) -> Share {
+        let dir = std::env::temp_dir().join(format!("krun-fs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            root_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        Share { dir, fs }
+    }
+
+    fn lookup(&self, name: &str) -> Inode {
+        let name = CString::new(name).unwrap();
+        let entry = self.fs.lookup(ctx(), fuse::ROOT_ID, &name).unwrap();
+        entry.inode
+    }
+
+    /// Open and read as the guest would.
+    fn read(&self, inode: Inode) -> io::Result<String> {
+        use std::os::unix::fs::FileExt;
+        let (handle, _) = self.fs.open(ctx(), inode, false, libc::O_RDONLY as u32)?;
+        let handles = self.fs.handles.read().unwrap();
+        let file = handles[&handle.unwrap()].file.read().unwrap();
+        let mut buf = [0; 64];
+        let n = file.read_at(&mut buf, 0)?;
+        Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn ctx() -> Context {
+    Context {
+        uid: 0,
+        gid: 0,
+        pid: 1,
+    }
+}
+
+fn is_stale(r: io::Result<String>) -> bool {
+    r.unwrap_err().raw_os_error() == Some(ESTALE)
+}
+
+#[test]
+fn a_file_the_host_replaced_is_looked_up_again() {
+    let s = Share::new("replaced");
+    std::fs::write(s.dir.join("f"), "old").unwrap();
+    let old = s.lookup("f");
+    assert_eq!(s.read(old).unwrap(), "old");
+    std::fs::write(s.dir.join("n"), "new").unwrap();
+    std::fs::rename(s.dir.join("n"), s.dir.join("f")).unwrap();
+    assert!(is_stale(s.read(old)));
+    let new = s.lookup("f");
+    assert_ne!(new, old);
+    assert_eq!(s.read(new).unwrap(), "new");
+}
+
+#[test]
+fn a_deleted_file_that_is_still_open_can_be_opened_again() {
+    let s = Share::new("deleted");
+    std::fs::write(s.dir.join("f"), "text").unwrap();
+    let inode = s.lookup("f");
+    let name = CString::new("f").unwrap();
+    s.fs.unlink(ctx(), fuse::ROOT_ID, &name).unwrap();
+    // As through /proc/self/fd: the kernel repeats the open with the same inode.
+    // macOS keeps a descriptor of such a file, and knows it by that.
+    if cfg!(target_os = "linux") {
+        assert!(is_stale(s.read(inode)));
+    }
+    assert_eq!(s.read(inode).unwrap(), "text");
+}
+
+#[test]
+fn a_file_with_another_name_is_not_gone() {
+    let s = Share::new("links");
+    std::fs::write(s.dir.join("f"), "text").unwrap();
+    std::fs::hard_link(s.dir.join("f"), s.dir.join("g")).unwrap();
+    let inode = s.lookup("f");
+    std::fs::remove_file(s.dir.join("f")).unwrap();
+    // Which name the guest opens is not known, so it is sent back; it finds the file.
+    assert!(is_stale(s.read(inode)));
+    assert_eq!(s.lookup("g"), inode);
+    assert_eq!(s.read(inode).unwrap(), "text");
+}
+
+#[test]
+fn a_file_the_host_changed_is_looked_up_again_before_an_open() {
+    let s = Share::new("changed");
+    let f = s.dir.join("f");
+    std::fs::write(&f, "short").unwrap();
+    let inode = s.lookup("f");
+    assert_eq!(s.read(inode).unwrap(), "short");
+    std::fs::write(&f, "a longer text").unwrap();
+    assert!(is_stale(s.read(inode)));
+    assert_eq!(s.lookup("f"), inode);
+    assert_eq!(s.read(inode).unwrap(), "a longer text");
+    // An attribute reply tells the guest as well.
+    std::fs::write(&f, "short").unwrap();
+    s.fs.getattr(ctx(), inode, None).unwrap();
+    assert_eq!(s.read(inode).unwrap(), "short");
+    // A mount point is not looked up: the guest comes back, and gets the file.
+    std::fs::write(&f, "once more").unwrap();
+    assert!(is_stale(s.read(inode)));
+    assert_eq!(s.read(inode).unwrap(), "once more");
+}
+
+#[test]
+fn a_file_the_host_kept_as_a_backup_is_not_the_one_of_that_name() {
+    let s = Share::new("backup");
+    let (f, b) = (s.dir.join("f"), s.dir.join("f~"));
+    std::fs::write(&f, "old").unwrap();
+    let old = s.lookup("f");
+    std::fs::rename(&f, &b).unwrap();
+    // The new one is not there yet, or it is.
+    assert!(is_stale(s.read(old)));
+    std::fs::write(&f, "new").unwrap();
+    assert_ne!(s.lookup("f"), old);
+    // A process that comes back to the same file means it; the next open is checked.
+    assert_eq!(s.read(old).unwrap(), "old");
+    assert!(is_stale(s.read(old)));
+    assert_eq!(s.read(old).unwrap(), "old");
+    // By its new name it is good, once the old one has timed out.
+    assert_eq!(s.lookup("f~"), old);
+    s.fs.inodes
+        .read()
+        .unwrap()
+        .get(&old)
+        .unwrap()
+        .told
+        .forget_name(1, c"f");
+    assert_eq!(s.read(old).unwrap(), "old");
+}
+
+#[test]
+fn a_folder_the_host_replaced_is_not_the_one_of_that_name() {
+    let s = Share::new("folder");
+    let (d, b) = (s.dir.join("d"), s.dir.join("b"));
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("f"), "old").unwrap();
+    let dir = s.lookup("d");
+    let f = s.fs.lookup(ctx(), dir, c"f").unwrap().inode;
+    assert_eq!(s.read(f).unwrap(), "old");
+    std::fs::rename(&d, &b).unwrap();
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("f"), "new").unwrap();
+    assert!(is_stale(s.read(f)));
+    let other = Context { pid: 5, ..ctx() };
+    let r = s.fs.opendir(other, dir, libc::O_RDONLY as u32);
+    assert_eq!(r.unwrap_err().raw_os_error(), Some(ESTALE));
+}
+
+#[test]
+fn a_file_the_guest_renamed_is_good() {
+    let s = Share::new("own-rename");
+    std::fs::write(s.dir.join("f"), "one").unwrap();
+    std::fs::write(s.dir.join("g"), "two").unwrap();
+    let (f, g) = (s.lookup("f"), s.lookup("g"));
+    let root = fuse::ROOT_ID;
+    s.fs.rename(ctx(), root, c"f", root, c"h", 0).unwrap();
+    assert_eq!(s.read(f).unwrap(), "one");
+    let exchange = 2; // RENAME_EXCHANGE
+    s.fs.rename(ctx(), root, c"h", root, c"g", exchange)
+        .unwrap();
+    assert_eq!(s.read(f).unwrap(), "one");
+    assert_eq!(s.read(g).unwrap(), "two");
+    // The rename tells the guest nothing about the size.
+    std::fs::write(s.dir.join("g"), "one and more").unwrap();
+    s.fs.rename(ctx(), root, c"g", root, c"f", 0).unwrap();
+    assert!(is_stale(s.read(f)));
+}
+fn errno<T>(r: io::Result<T>) -> i32 {
+    r.err().and_then(|e| e.raw_os_error()).unwrap_or(0)
+}
+
+/// A folder with the old `d/f` and `d/g` in it, known to the guest, that the host then
+/// replaced by one with a new `f` and an `x`.
+fn replaced_folder(name: &str) -> (Share, Inode, Inode) {
+    let s = Share::new(name);
+    let d = s.dir.join("d");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("f"), "old").unwrap();
+    std::fs::write(d.join("g"), "old").unwrap();
+    let dir = s.lookup("d");
+    let f = s.fs.lookup(ctx(), dir, c"f").unwrap().inode;
+    s.fs.lookup(ctx(), dir, c"g").unwrap();
+    std::fs::rename(&d, s.dir.join("moved")).unwrap();
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("f"), "new").unwrap();
+    std::fs::write(d.join("x"), "new").unwrap();
+    (s, dir, f)
+}
+
+/// A name the guest never had: one lookup, then the retry from the top.
+#[test]
+fn a_new_name_in_a_replaced_folder_is_found() {
+    let (s, dir, _) = replaced_folder("new-name");
+    assert_eq!(errno(s.fs.lookup(ctx(), dir, c"x")), ESTALE);
+    let new = s.lookup("d");
+    let x = s.fs.lookup(ctx(), new, c"x").unwrap().inode;
+    assert_eq!(s.read(x).unwrap(), "new");
+}
+
+/// A name the guest had, gone from the old folder: the kernel checks it, drops it and
+/// looks it up again, all in the first try. The ESTALE must come with the second lookup.
+#[test]
+fn the_check_of_a_known_name_does_not_use_up_the_answer() {
+    let (s, dir, _) = replaced_folder("known-name");
+    std::fs::remove_file(s.dir.join("moved/g")).unwrap();
+    std::fs::write(s.dir.join("d/g"), "new").unwrap();
+    assert_eq!(errno(s.fs.lookup(ctx(), dir, c"g")), ENOENT);
+    assert_eq!(errno(s.fs.lookup(ctx(), dir, c"g")), ESTALE);
+    let new = s.lookup("d");
+    let g = s.fs.lookup(ctx(), new, c"g").unwrap().inode;
+    assert_eq!(s.read(g).unwrap(), "new");
+}
+
+/// A program that works in the old folder has no other to go to. It never sees ESTALE,
+/// however often its retry asks, and gets the files of the old folder.
+#[test]
+fn a_program_in_the_old_folder_sees_no_estale() {
+    let (s, dir, f) = replaced_folder("working-dir");
+    // A missing name: lookup, ESTALE, the retry.
+    assert_eq!(errno(s.fs.lookup(ctx(), dir, c"y")), ESTALE);
+    assert_eq!(errno(s.fs.lookup(ctx(), dir, c"y")), ENOENT);
+    assert_eq!(errno(s.fs.lookup(ctx(), dir, c"y")), ENOENT);
+    // An open: ESTALE, and the retry looks the name up, twice if it is gone by now.
+    let other = Context { pid: 2, ..ctx() };
+    let open = |inode| s.fs.open(other, inode, false, libc::O_RDONLY as u32);
+    assert_eq!(errno(open(f)), ESTALE);
+    assert_eq!(s.fs.lookup(other, dir, c"f").unwrap().inode, f);
+    assert_eq!(errno(open(f)), 0);
+    assert_eq!(errno(open(f)), ESTALE);
+    std::fs::remove_file(s.dir.join("moved/f")).unwrap();
+    assert_eq!(errno(s.fs.lookup(other, dir, c"f")), ENOENT);
+    assert_eq!(errno(s.fs.lookup(other, dir, c"f")), ENOENT);
+    assert_eq!(errno(s.fs.lookup(other, dir, c"f")), ENOENT);
+}
+
+/// Requests of the guest's kernel itself, and of threads it has no number for.
+#[test]
+fn thread_0_gets_no_estale() {
+    let (s, dir, f) = replaced_folder("thread-0");
+    let kernel = Context { pid: 0, ..ctx() };
+    for _ in 0..3 {
+        assert_eq!(errno(s.fs.lookup(kernel, dir, c"x")), ENOENT);
+        assert_eq!(errno(s.fs.open(kernel, f, false, 0)), 0);
+    }
+}
+
+/// Opening to empty a file: the one of that name is not touched before the guest has
+/// looked it up, nor is the backup.
+#[test]
+fn a_truncating_open_empties_no_other_file() {
+    let s = Share::new("truncate");
+    let (f, b) = (s.dir.join("f"), s.dir.join("f~"));
+    std::fs::write(&f, "old").unwrap();
+    let old = s.lookup("f");
+    std::fs::rename(&f, &b).unwrap();
+    std::fs::write(&f, "new").unwrap();
+    let trunc = libc::O_WRONLY as u32 | 0o1000;
+    assert_eq!(errno(s.fs.open(ctx(), old, false, trunc)), ESTALE);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+}
+
+/// The retry finds its file gone once more. macOS cannot open a file without a name.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_retry_opens_the_file_of_that_name_if_that_is_certain() {
+    let s = Share::new("gone-again");
+    let f = s.dir.join("f");
+    let replace = |text: &str| {
+        std::fs::write(s.dir.join("n"), text).unwrap();
+        std::fs::rename(s.dir.join("n"), &f).unwrap();
+    };
+    replace("one");
+    let one = s.lookup("f");
+    replace("two");
+    assert!(is_stale(s.read(one)));
+    let two = s.lookup("f");
+    replace("three");
+    assert_eq!(s.read(two).unwrap(), "three");
+    // Not to empty it.
+    let trunc = libc::O_WRONLY as u32 | 0o1000;
+    assert_eq!(errno(s.fs.open(ctx(), two, false, trunc)), ESTALE);
+    assert_eq!(errno(s.fs.open(ctx(), two, false, trunc)), ENOENT);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "three");
+    // Nor with two names: which one the guest opened is not known.
+    let three = s.lookup("f");
+    std::fs::hard_link(&f, s.dir.join("g")).unwrap();
+    assert_eq!(s.lookup("g"), three);
+    std::fs::remove_file(s.dir.join("g")).unwrap();
+    std::fs::write(s.dir.join("g"), "other").unwrap();
+    replace("four");
+    assert!(is_stale(s.read(three)));
+    assert_eq!(errno(s.read(three)), ENOENT);
+}
+
+/// stat, access and the like of a file that is gone: once ESTALE, and the retry of the
+/// same call never again.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_request_for_a_file_that_is_gone_is_sent_back_once() {
+    let s = Share::new("getattr");
+    std::fs::write(s.dir.join("f"), "text").unwrap();
+    let inode = s.lookup("f");
+    std::fs::remove_file(s.dir.join("f")).unwrap();
+    let stat = || {
+        let e = s.fs.getattr(ctx(), inode, None).unwrap_err();
+        s.fs.inode_error(ctx(), e).raw_os_error()
+    };
+    assert_eq!(
+        [stat(), stat(), stat()],
+        [Some(ESTALE), Some(ENOENT), Some(ENOENT)]
+    );
+}

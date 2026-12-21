@@ -68,6 +68,10 @@ impl FileSystem for PassthroughFsRo {
     type Inode = Inode;
     type Handle = Handle;
 
+    fn inode_error(&self, ctx: Context, e: io::Error) -> io::Error {
+        self.inner.inode_error(ctx, e)
+    }
+
     // --- Delegated read-only operations ---
 
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {

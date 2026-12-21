@@ -810,10 +810,21 @@ impl PassthroughFs {
     fn renamed(&self, ctx: Context, old: (Inode, &CStr), new: (Inode, &CStr)) -> io::Result<()> {
         let entry = self.find(ctx, new.0, new.1)?;
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.told.renamed_from(old.0, old.1);
+            data.told.forget_name(old.0, old.1);
         }
         self.forget(ctx, entry.inode, 1);
         Ok(())
+    }
+
+    /// Whether the guest was led somewhere by this name before; then forget it. A search
+    /// through all inodes, but only for a name that is gone from a folder that was moved.
+    fn forget_name(&self, parent: Inode, name: &CStr) -> bool {
+        let inodes = self.inodes.read().unwrap();
+        let found: Vec<_> = inodes
+            .values()
+            .filter(|data| data.told.forget_name(parent, name))
+            .collect();
+        !found.is_empty()
     }
 
     /// Whether the host moved the inode, or a folder above it, away from a name that the
@@ -822,8 +833,8 @@ impl PassthroughFs {
     /// until the name times out.
     fn moved(&self, inode: Inode) -> bool {
         let mut todo = vec![inode];
-        // Names of names, but no more than a path has parts: folders do not nest in
-        // themselves, except in what the guest was told at different times.
+        // At most 256 steps; what is further up than that is not checked. Folders do not
+        // nest in themselves, except in what the guest was told at different times.
         for _ in 0..256 {
             let Some(inode) = todo.pop() else {
                 return false;
@@ -883,7 +894,7 @@ impl PassthroughFs {
         // Not `st_nlink == 0` for a file that is gone: some file systems report that for
         // every file, and `moved()` sees it by its names.
         let stale = (file && sized && data.told.changed(version(&st))) || self.moved(inode);
-        if self.sent_back.answer(ctx.pid as u32, stale) == Answer::SendBack {
+        if self.sent_back.open(ctx.pid as u32, stale) == Answer::SendBack {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
         Ok(())
@@ -1169,14 +1180,18 @@ impl FileSystem for PassthroughFs {
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
         let entry = match self.find(ctx, parent, name) {
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) && self.moved(parent) => {
-                // Not in the folder that the guest knows, which is no longer the one of
-                // that name.
-                let back = self.sent_back.answer(ctx.pid as u32, true) == Answer::SendBack;
-                return Err(match back {
-                    true => io::Error::from_raw_os_error(libc::ESTALE),
-                    false => e,
-                });
+            // Not in the folder that the guest knows, which is no longer the one of that
+            // name. The guest's kernel asks twice within one try for a name it has had: to
+            // check it, and, as that fails, to find it anew. The first gets the plain
+            // answer, or the ESTALE would be lost on the check, and the second be taken for
+            // the retry.
+            Err(e)
+                if e.raw_os_error() == Some(libc::ENOENT)
+                    && self.moved(parent)
+                    && !self.forget_name(parent, name)
+                    && self.sent_back.other(ctx.pid as u32, true) == Answer::SendBack =>
+            {
+                return Err(io::Error::from_raw_os_error(libc::ESTALE));
             }
             r => r?,
         };
@@ -2362,6 +2377,10 @@ impl FileSystem for PassthroughFs {
 }
 
 #[cfg(test)]
+#[path = "../stale_tests.rs"]
+mod stale_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2467,193 +2486,5 @@ mod tests {
              the server uid (the scoped_cred Drop regressed to restoring euid 0)"
         );
         Ok(())
-    }
-
-    /// A share of a new folder, as the guest's kernel would use it.
-    struct Share {
-        dir: std::path::PathBuf,
-        fs: PassthroughFs,
-    }
-
-    impl Share {
-        fn new(name: &str) -> Share {
-            let dir = std::env::temp_dir().join(format!("krun-fs-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let cfg = Config {
-                root_dir: dir.to_string_lossy().into_owned(),
-                ..Default::default()
-            };
-            let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
-            fs.init(FsOptions::empty()).unwrap();
-            Share { dir, fs }
-        }
-
-        fn lookup(&self, name: &str) -> Inode {
-            let name = CString::new(name).unwrap();
-            let entry = self.fs.lookup(ctx(), fuse::ROOT_ID, &name).unwrap();
-            entry.inode
-        }
-
-        /// Open and read as the guest would.
-        fn read(&self, inode: Inode) -> io::Result<String> {
-            use std::os::unix::fs::FileExt;
-            let (handle, _) = self.fs.open(ctx(), inode, false, libc::O_RDONLY as u32)?;
-            let handles = self.fs.handles.read().unwrap();
-            let file = handles[&handle.unwrap()].file.read().unwrap();
-            let mut buf = [0; 64];
-            let n = file.read_at(&mut buf, 0)?;
-            Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
-        }
-    }
-
-    impl Drop for Share {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    fn ctx() -> Context {
-        Context {
-            uid: 0,
-            gid: 0,
-            pid: 0,
-        }
-    }
-
-    fn is_stale(r: io::Result<String>) -> bool {
-        r.unwrap_err().raw_os_error() == Some(libc::ESTALE)
-    }
-
-    #[test]
-    fn a_file_the_host_replaced_is_looked_up_again() {
-        let s = Share::new("replaced");
-        std::fs::write(s.dir.join("f"), "old").unwrap();
-        let old = s.lookup("f");
-        assert_eq!(s.read(old).unwrap(), "old");
-        std::fs::write(s.dir.join("n"), "new").unwrap();
-        std::fs::rename(s.dir.join("n"), s.dir.join("f")).unwrap();
-        assert!(is_stale(s.read(old)));
-        let new = s.lookup("f");
-        assert_ne!(new, old);
-        assert_eq!(s.read(new).unwrap(), "new");
-    }
-
-    #[test]
-    fn a_deleted_file_that_is_still_open_can_be_opened_again() {
-        let s = Share::new("deleted");
-        std::fs::write(s.dir.join("f"), "text").unwrap();
-        let inode = s.lookup("f");
-        let name = CString::new("f").unwrap();
-        s.fs.unlink(ctx(), fuse::ROOT_ID, &name).unwrap();
-        // As through /proc/self/fd: the kernel repeats the open with the same inode.
-        assert!(is_stale(s.read(inode)));
-        assert_eq!(s.read(inode).unwrap(), "text");
-    }
-
-    #[test]
-    fn a_file_with_another_name_is_not_gone() {
-        let s = Share::new("links");
-        std::fs::write(s.dir.join("f"), "text").unwrap();
-        std::fs::hard_link(s.dir.join("f"), s.dir.join("g")).unwrap();
-        let inode = s.lookup("f");
-        std::fs::remove_file(s.dir.join("f")).unwrap();
-        // Which name the guest opens is not known, so it is sent back; it finds the file.
-        assert!(is_stale(s.read(inode)));
-        assert_eq!(s.lookup("g"), inode);
-        assert_eq!(s.read(inode).unwrap(), "text");
-    }
-
-    #[test]
-    fn a_file_the_host_changed_is_looked_up_again_before_an_open() {
-        let s = Share::new("changed");
-        let f = s.dir.join("f");
-        std::fs::write(&f, "short").unwrap();
-        let inode = s.lookup("f");
-        assert_eq!(s.read(inode).unwrap(), "short");
-        std::fs::write(&f, "a longer text").unwrap();
-        assert!(is_stale(s.read(inode)));
-        assert_eq!(s.lookup("f"), inode);
-        assert_eq!(s.read(inode).unwrap(), "a longer text");
-        // An attribute reply tells the guest as well.
-        std::fs::write(&f, "short").unwrap();
-        s.fs.getattr(ctx(), inode, None).unwrap();
-        assert_eq!(s.read(inode).unwrap(), "short");
-        // A mount point is not looked up: the guest comes back, and gets the file.
-        std::fs::write(&f, "once more").unwrap();
-        assert!(is_stale(s.read(inode)));
-        assert_eq!(s.read(inode).unwrap(), "once more");
-    }
-
-    #[test]
-    fn a_file_the_host_kept_as_a_backup_is_not_the_one_of_that_name() {
-        let s = Share::new("backup");
-        let (f, b) = (s.dir.join("f"), s.dir.join("f~"));
-        std::fs::write(&f, "old").unwrap();
-        let old = s.lookup("f");
-        std::fs::rename(&f, &b).unwrap();
-        // The new one is not there yet, or it is.
-        assert!(is_stale(s.read(old)));
-        std::fs::write(&f, "new").unwrap();
-        assert_ne!(s.lookup("f"), old);
-        // A process that comes back to the same file means it; the next open is checked.
-        assert_eq!(s.read(old).unwrap(), "old");
-        assert!(is_stale(s.read(old)));
-        assert_eq!(s.read(old).unwrap(), "old");
-        // By its new name it is good, once the old one has timed out.
-        assert_eq!(s.lookup("f~"), old);
-        s.fs.inodes
-            .read()
-            .unwrap()
-            .get(&old)
-            .unwrap()
-            .told
-            .renamed_from(1, c"f");
-        assert_eq!(s.read(old).unwrap(), "old");
-    }
-
-    #[test]
-    fn a_folder_the_host_replaced_is_not_the_one_of_that_name() {
-        let s = Share::new("folder");
-        let (d, b) = (s.dir.join("d"), s.dir.join("b"));
-        std::fs::create_dir(&d).unwrap();
-        std::fs::write(d.join("f"), "old").unwrap();
-        let dir = s.lookup("d");
-        let f = s.fs.lookup(ctx(), dir, c"f").unwrap().inode;
-        assert_eq!(s.read(f).unwrap(), "old");
-        std::fs::rename(&d, &b).unwrap();
-        std::fs::create_dir(&d).unwrap();
-        std::fs::write(d.join("f"), "new").unwrap();
-        assert!(is_stale(s.read(f)));
-        let other = Context { pid: 5, ..ctx() };
-        let r = s.fs.opendir(other, dir, libc::O_RDONLY as u32);
-        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::ESTALE));
-        // What is only in the new one: once ESTALE, then the plain answer for a process
-        // that works in the old one.
-        for want in [libc::ESTALE, libc::ENOENT] {
-            let pid = Context { pid: 7, ..ctx() };
-            let e = s.fs.lookup(pid, dir, c"x").err().unwrap();
-            assert_eq!(e.raw_os_error(), Some(want));
-        }
-    }
-
-    #[test]
-    fn a_file_the_guest_renamed_is_good() {
-        let s = Share::new("own-rename");
-        std::fs::write(s.dir.join("f"), "one").unwrap();
-        std::fs::write(s.dir.join("g"), "two").unwrap();
-        let (f, g) = (s.lookup("f"), s.lookup("g"));
-        let root = fuse::ROOT_ID;
-        s.fs.rename(ctx(), root, c"f", root, c"h", 0).unwrap();
-        assert_eq!(s.read(f).unwrap(), "one");
-        let exchange = libc::RENAME_EXCHANGE;
-        s.fs.rename(ctx(), root, c"h", root, c"g", exchange)
-            .unwrap();
-        assert_eq!(s.read(f).unwrap(), "one");
-        assert_eq!(s.read(g).unwrap(), "two");
-        // The rename tells the guest nothing about the size.
-        std::fs::write(s.dir.join("g"), "one and more").unwrap();
-        s.fs.rename(ctx(), root, c"g", root, c"f", 0).unwrap();
-        assert!(is_stale(s.read(f)));
     }
 }

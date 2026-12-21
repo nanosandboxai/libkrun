@@ -13,8 +13,11 @@ const MAX_SENT_BACK: usize = 1024;
 /// The guest's kernel then looks every name on the way up again and repeats the system
 /// call, once; a second ESTALE would reach the program. The retry may well come to
 /// another inode, and the host may have changed that one too by then, so there is one
-/// note for each thread and not for each inode. The thread's next open uses it up,
-/// whatever it finds.
+/// note for each thread and not for each inode.
+///
+/// An open is the last request of its system call, so it uses the note up, whatever it
+/// finds. Other requests can be followed by more of the same call, so they leave the note
+/// alone, and it runs out.
 #[derive(Debug, Default)]
 pub(super) struct SentBack(Mutex<HashMap<u32, Instant>>);
 
@@ -34,17 +37,29 @@ impl SentBack {
     /// `stale`. If the guest comes back and it still is, it has no name to look up, or
     /// means that very file: a mount point, a file it deleted while it was open, a working
     /// directory the host moved.
-    pub(super) fn answer(&self, pid: u32, stale: bool) -> Answer {
-        self.answer_at(pid, stale, Instant::now())
+    pub(super) fn open(&self, pid: u32, stale: bool) -> Answer {
+        self.answer(pid, stale, true, Instant::now())
     }
 
-    fn answer_at(&self, pid: u32, stale: bool, now: Instant) -> Answer {
+    /// The same for a request that is not an open.
+    pub(super) fn other(&self, pid: u32, stale: bool) -> Answer {
+        self.answer(pid, stale, false, Instant::now())
+    }
+
+    fn answer(&self, pid: u32, stale: bool, open: bool, now: Instant) -> Answer {
         let mut notes = self.0.lock().unwrap();
         let recent = |at: &Instant| now.saturating_duration_since(*at) < RETRY_WITHIN;
-        if notes.remove(&pid).is_some_and(|at| recent(&at)) {
+        let note = if open {
+            notes.remove(&pid)
+        } else {
+            notes.get(&pid).copied()
+        };
+        if note.is_some_and(|at| recent(&at)) {
             return Answer::ServeRetry;
         }
-        if !stale {
+        // Thread 0 is the guest's kernel itself, or a thread it has no number for: many
+        // that cannot be told apart, and who does not repeat a call.
+        if !stale || pid == 0 {
             return Answer::Serve;
         }
         // A thread that finds the name gone does not come back.
@@ -65,6 +80,9 @@ pub(super) struct Told(Mutex<State>);
 
 /// Names kept per file. One with more hard links than that is not checked by all.
 const MAX_NAMES: usize = 8;
+
+/// How long one of several names of a file is kept.
+const KEEP_OTHER_NAMES: Duration = Duration::from_secs(60);
 
 /// A name that led the guest to the inode.
 #[derive(Debug)]
@@ -105,9 +123,11 @@ impl Told {
     /// The guest looked `name` up in `parent`, and it led here.
     pub(super) fn found_by(&self, parent: u64, name: &CStr) {
         let mut state = self.0.lock().unwrap();
-        state
-            .names
-            .retain(|n| n.parent != parent || n.name.as_c_str() != name);
+        // The others only while they matter to `names()`; one that is alone stays, so that
+        // `has_name()` knows it for as long as the guest may have it.
+        state.names.retain(|n| {
+            (n.parent != parent || n.name.as_c_str() != name) && n.at.elapsed() <= KEEP_OTHER_NAMES
+        });
         if state.names.len() == MAX_NAMES {
             state.names.remove(0);
         }
@@ -118,22 +138,23 @@ impl Told {
         });
     }
 
-    /// The guest itself took this name away.
-    pub(super) fn renamed_from(&self, parent: u64, name: &CStr) {
+    /// This name does not lead here any more, and the guest knows. Returns whether it did.
+    pub(super) fn forget_name(&self, parent: u64, name: &CStr) -> bool {
         let mut state = self.0.lock().unwrap();
+        let before = state.names.len();
         state
             .names
             .retain(|n| n.parent != parent || n.name.as_c_str() != name);
+        state.names.len() < before
     }
 
     /// The names looked up at most `timeout` ago. The guest's kernel looks an older one
     /// up again before it uses it.
     pub(super) fn names(&self, timeout: Duration) -> Vec<(u64, CString)> {
-        let mut state = self.0.lock().unwrap();
+        let state = self.0.lock().unwrap();
         // The timeout starts when the guest has the reply.
         let timeout = timeout + Duration::from_secs(1);
-        state.names.retain(|n| n.at.elapsed() <= timeout);
-        let names = state.names.iter();
+        let names = state.names.iter().filter(|n| n.at.elapsed() <= timeout);
         names.map(|n| (n.parent, n.name.clone())).collect()
     }
 
@@ -152,7 +173,7 @@ impl Told {
 
 #[cfg(test)]
 mod tests {
-    use super::Answer::*;
+    use super::Answer::{SendBack, Serve, ServeRetry};
     use super::*;
 
     fn version(size: i64, mtime_nsec: i64) -> Version {
@@ -168,36 +189,36 @@ mod tests {
         let sent = SentBack::default();
         let (a, b) = (Told::default(), Told::default());
         a.attributes(version(1, 0));
-        assert_eq!(sent.answer(1, a.changed(version(1, 0))), Serve);
-        assert_eq!(sent.answer(1, a.changed(version(2, 0))), SendBack);
+        assert_eq!(sent.open(1, a.changed(version(1, 0))), Serve);
+        assert_eq!(sent.open(1, a.changed(version(2, 0))), SendBack);
         // Looked up again, and changed again before the retry.
         a.attributes(version(2, 0));
-        assert_eq!(sent.answer(1, a.changed(version(3, 0))), ServeRetry);
+        assert_eq!(sent.open(1, a.changed(version(3, 0))), ServeRetry);
         // The next open is checked again; its retry comes to another file, changed too.
-        assert_eq!(sent.answer(1, a.changed(version(3, 0))), SendBack);
+        assert_eq!(sent.open(1, a.changed(version(3, 0))), SendBack);
         b.attributes(version(1, 0));
-        assert_eq!(sent.answer(1, b.changed(version(2, 0))), ServeRetry);
+        assert_eq!(sent.open(1, b.changed(version(2, 0))), ServeRetry);
         // A retry that finds nothing wrong uses the note up as well.
-        assert_eq!(sent.answer(1, true), SendBack);
-        assert_eq!(sent.answer(1, false), ServeRetry);
-        assert_eq!(sent.answer(1, true), SendBack);
+        assert_eq!(sent.open(1, true), SendBack);
+        assert_eq!(sent.open(1, false), ServeRetry);
+        assert_eq!(sent.open(1, true), SendBack);
     }
 
     #[test]
     fn each_thread_is_sent_back_for_itself_and_for_a_moment() {
         let sent = SentBack::default();
         let now = Instant::now();
-        assert_eq!(sent.answer_at(1, true, now), SendBack);
-        assert_eq!(sent.answer_at(2, true, now), SendBack);
-        assert_eq!(sent.answer_at(1, true, now), ServeRetry);
+        assert_eq!(sent.answer(1, true, true, now), SendBack);
+        assert_eq!(sent.answer(2, true, true, now), SendBack);
+        assert_eq!(sent.answer(1, true, true, now), ServeRetry);
         // The second did not come back: its open much later is another one.
-        assert_eq!(sent.answer_at(2, true, now + RETRY_WITHIN), SendBack);
+        assert_eq!(sent.answer(2, true, true, now + RETRY_WITHIN), SendBack);
         // Those who never come back do not add up, and nobody waits for them.
         for pid in 10..10 + 2 * MAX_SENT_BACK as u32 {
-            sent.answer_at(pid, true, now + RETRY_WITHIN);
+            sent.answer(pid, true, true, now + RETRY_WITHIN);
         }
         assert_eq!(sent.0.lock().unwrap().len(), MAX_SENT_BACK);
-        assert_eq!(sent.answer_at(5, true, now + 3 * RETRY_WITHIN), SendBack);
+        assert_eq!(sent.answer(5, true, true, now + 3 * RETRY_WITHIN), SendBack);
         assert_eq!(sent.0.lock().unwrap().len(), 1);
     }
 
@@ -224,7 +245,7 @@ mod tests {
         let minute = Duration::from_secs(60);
         let names = vec![(1, g.to_owned()), (1, f.to_owned()), (2, f.to_owned())];
         assert_eq!(s.names(minute), names);
-        s.renamed_from(1, f);
+        assert!(s.forget_name(1, f) && !s.forget_name(1, f));
         assert_eq!(s.names(minute).len(), 2);
         s.0.lock().unwrap().names[0].at -= Duration::from_secs(7);
         assert_eq!(s.names(Duration::from_secs(5)), [(2, f.to_owned())]);
@@ -232,5 +253,20 @@ mod tests {
             s.found_by(i, f);
         }
         assert_eq!(s.names(minute).len(), MAX_NAMES);
+    }
+
+    #[test]
+    fn only_an_open_uses_the_note_up() {
+        let sent = SentBack::default();
+        assert_eq!(sent.other(1, true), SendBack);
+        // As often as the retry asks, stale or not.
+        assert_eq!(sent.other(1, true), ServeRetry);
+        assert_eq!(sent.other(1, false), ServeRetry);
+        assert_eq!(sent.open(1, true), ServeRetry);
+        assert_eq!(sent.open(1, true), SendBack);
+        assert_eq!(sent.other(1, true), ServeRetry);
+        // Nobody comes back as thread 0.
+        assert_eq!(sent.other(0, true), Serve);
+        assert_eq!(sent.open(0, true), Serve);
     }
 }
