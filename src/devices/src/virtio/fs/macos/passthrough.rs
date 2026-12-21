@@ -1013,7 +1013,8 @@ impl PassthroughFs {
             InodeHandle::Path(c_path) => unsafe {
                 libc::open(
                     c_path.as_ptr(),
-                    (flags | libc::O_CLOEXEC | libc::O_NOFOLLOW) & !libc::O_EXLOCK,
+                    (flags | libc::O_CLOEXEC | libc::O_NOFOLLOW_ANY)
+                        & !(libc::O_EXLOCK | libc::O_NOFOLLOW),
                 )
             },
             // Check if we have recently unlinked the inode and kept open a file descriptor to it.
@@ -1338,9 +1339,10 @@ impl PassthroughFs {
             return None;
         };
         let c_path = self.name_to_path(*parent, name).ok()?;
-        let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK;
         // Safe because we check the return value, and own the descriptor.
-        let fd = unsafe { libc::open(c_path.as_ptr(), flags & !libc::O_CREAT) };
+        let fd =
+            unsafe { libc::open(c_path.as_ptr(), flags & !(libc::O_CREAT | libc::O_NOFOLLOW)) };
         let file = (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })?;
         file.metadata().ok()?.is_file().then_some(file)
     }
@@ -2703,6 +2705,12 @@ impl FileSystem for PassthroughFs {
         extensions: Extensions,
     ) -> io::Result<Entry> {
         self.room_to_make(name)?;
+        // The guest makes no device nodes, as on Linux. The one numbered 0 is none; overlayfs
+        // marks removed files with it.
+        let kind = mode & libc::S_IFMT as u32;
+        if (kind == libc::S_IFBLK as u32 || kind == libc::S_IFCHR as u32) && rdev != 0 {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::EPERM)));
+        }
         match self.cfg.semantics {
             PermissionSemantics::LinuxComplete => {
                 self.mknod_complete(ctx, parent, name, mode, rdev, umask, extensions)

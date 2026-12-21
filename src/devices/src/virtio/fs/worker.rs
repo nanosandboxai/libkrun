@@ -85,7 +85,12 @@ pub struct FsWorker {
     exit_code: Arc<AtomicI32>,
     #[cfg(target_os = "macos")]
     map_sender: Option<Sender<WorkerMessage>>,
+    failed: usize,
 }
+
+/// Messages that could not be handled are in the log up to this many: the guest can send
+/// any number.
+const MAX_FAILED_SAID: usize = 20;
 
 impl FsWorker {
     #[allow(clippy::too_many_arguments)]
@@ -136,6 +141,7 @@ impl FsWorker {
             exit_code,
             #[cfg(target_os = "macos")]
             map_sender,
+            failed: 0,
         })
     }
 
@@ -259,7 +265,10 @@ impl FsWorker {
                 (_, Err(e)) => Err(FsError::QueueWriter(e)),
             };
             let len = len.unwrap_or_else(|e| {
-                error!("error handling message: {e:?}");
+                if self.failed < MAX_FAILED_SAID {
+                    self.failed += 1;
+                    error!("error handling message {}: {e:?}", self.failed);
+                }
                 let reader = Reader::new(&self.mem, head.clone());
                 let writer = Writer::new(&self.mem, head.clone());
                 match (reader, writer) {

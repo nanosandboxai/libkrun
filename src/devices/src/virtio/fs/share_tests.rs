@@ -477,6 +477,18 @@ fn at_the_limit_nothing_is_left_half_done() {
     assert_eq!(budget.used(), 0);
 }
 
+/// A device node is refused with its number on both systems.
+#[test]
+fn a_device_number_is_refused() {
+    let s = Share::new("device");
+    let make = |rdev| {
+        let (kind, ext) = (libc::S_IFCHR as u32 | 0o644, Extensions::default());
+        s.fs.mknod(ctx(), fuse::ROOT_ID, c"c", kind, rdev, 0, ext)
+    };
+    assert_eq!(make(0x103).map(|_| ()).unwrap_err().raw_os_error(), Some(1));
+    assert!(!s.dir.join("c").exists());
+}
+
 /// The server has a descriptor for each file that the guest knows. When they run out, a
 /// new file is an error, and those the guest knows can still be opened. In a process of
 /// its own, as the limit is that of the process.
