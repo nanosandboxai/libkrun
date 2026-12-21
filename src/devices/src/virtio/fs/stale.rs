@@ -29,8 +29,8 @@ const MAX_SENT_BACK: usize = 1024;
 /// lookup prove nothing: the guest may still go by a name that leads elsewhere by now.
 ///
 /// An open is the last request of its system call, so it uses the note up, whatever it
-/// finds. Other requests can be followed by more of the same call, so they leave the note
-/// alone, and it runs out.
+/// finds, and so does a change that finds its file. Other requests can be followed by
+/// more of the same call, so they leave the note alone, and it runs out.
 ///
 /// The note of a thread that was killed stays until then. If another gets its number and
 /// has just looked the inode up, one check of its open is left out.
@@ -46,6 +46,9 @@ struct Note {
     inode: Option<u64>,
     /// The inode, or the folder of the name, and the folders above it.
     path: Vec<u64>,
+    /// The retry was a change, and it was served though nothing had improved. The next
+    /// change is another call: `chmod a b` can be two names of one file.
+    served: bool,
 }
 
 /// A request of the guest.
@@ -64,6 +67,11 @@ pub(super) enum Kind {
     Open,
     /// A name that is not in the folder `inode`.
     Lookup,
+    /// A change of an inode, as chmod or truncate. `more`: the same call can have more
+    /// requests after it.
+    Change {
+        more: bool,
+    },
     /// Anything else for an inode.
     Other,
 }
@@ -80,6 +88,16 @@ pub(super) enum Answer {
 }
 
 impl SentBack {
+    /// The call of the guest thread `pid` was a success.
+    pub(super) fn done(&self, pid: u32) {
+        self.0.lock().unwrap().remove(&pid);
+    }
+
+    #[cfg(test)]
+    pub(super) fn forget_all(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
     /// How to answer `request` when what the guest knows is `stale`. If the guest comes
     /// back and it still is, it has no name to look up, or means that very file: a mount
     /// point, a file it deleted while it was open, a working directory the host moved.
@@ -103,19 +121,30 @@ impl SentBack {
         let pid = request.pid;
         let mut notes = self.0.lock().unwrap();
         let recent = |n: &Note| now.saturating_duration_since(n.at) < RETRY_WITHIN;
-        let open = request.kind == Kind::Open;
+        let change = matches!(request.kind, Kind::Change { .. });
+        let last = match request.kind {
+            Kind::Open => true,
+            Kind::Change { more } => !stale && !more,
+            Kind::Lookup | Kind::Other => false,
+        };
         let retry = notes.get(&pid).is_some_and(|n| {
             let again = request.looked_up.is_some_and(|at| at >= n.at);
-            let same = match open {
-                true => n.inode == Some(request.inode),
-                false => n.path.contains(&request.inode),
+            let same = match request.kind {
+                Kind::Open => n.inode == Some(request.inode),
+                Kind::Change { .. } => n.inode == Some(request.inode) && !n.served,
+                Kind::Lookup | Kind::Other => n.path.contains(&request.inode),
             };
-            recent(n) && (again || same)
+            recent(n) && (again && !(n.served && change) || same)
         });
-        if open {
+        if last {
             notes.remove(&pid);
         }
         if retry {
+            // What it finds now, such as no file at all, still belongs to this call.
+            let mark = change && request.kind != (Kind::Change { more: true });
+            if let Some(note) = notes.get_mut(&pid).filter(|_| mark) {
+                note.served = true;
+            }
             return Answer::ServeRetry;
         }
         // Thread 0 is the guest's kernel itself, or a thread it has no number for: many
@@ -134,6 +163,7 @@ impl SentBack {
             at: now,
             inode: (request.kind != Kind::Lookup).then_some(request.inode),
             path: path(),
+            served: false,
         };
         notes.insert(pid, note);
         Answer::SendBack
@@ -532,6 +562,42 @@ mod tests {
         assert_eq!(ask(5, before, Open, 10), ServeRetry);
         assert_eq!(ask(2, None, Lookup, 11), SendBack);
         assert_eq!(ask(2, None, Open, 12), SendBack);
+    }
+
+    #[test]
+    fn a_change_uses_the_note_up_once_it_finds_its_file() {
+        let sent = SentBack::default();
+        let start = Instant::now();
+        let before = Some(start - MS);
+        let ask = |inode, at, stale, kind, n| {
+            let request = Request {
+                kind,
+                ..request(1, inode, at)
+            };
+            answer(&sent, request, stale, start + n * MS)
+        };
+        use Kind::Other;
+        const CHANGE: Kind = Kind::Change { more: false };
+        // Two names of inode 3, both replaced: 4 and 5 now. Each call is sent back once.
+        assert_eq!(ask(3, before, true, CHANGE, 0), SendBack);
+        assert_eq!(ask(4, Some(start + MS), false, CHANGE, 2), ServeRetry);
+        assert_eq!(ask(3, before, true, CHANGE, 3), SendBack);
+        assert_eq!(ask(5, Some(start + 4 * MS), false, CHANGE, 5), ServeRetry);
+        // Without a name to look up it is served, and what it finds then is no new call.
+        assert_eq!(ask(3, before, true, CHANGE, 6), SendBack);
+        assert_eq!(ask(3, before, true, CHANGE, 7), ServeRetry);
+        assert_eq!(ask(3, before, true, Other, 8), ServeRetry);
+        // Once: `chmod a b`, of which `a` is still this file and `b` another one by now.
+        assert_eq!(ask(3, before, true, CHANGE, 8), SendBack);
+        assert_eq!(ask(3, Some(start + 8 * MS), true, CHANGE, 8), ServeRetry);
+        assert_eq!(ask(3, Some(start + 8 * MS), true, CHANGE, 8), SendBack);
+        // chown of a file with capabilities: they are removed first, in the same call.
+        let first = Kind::Change { more: true };
+        assert_eq!(ask(3, before, true, first, 8), ServeRetry);
+        assert_eq!(ask(3, before, true, CHANGE, 8), ServeRetry);
+        assert_eq!(ask(3, before, true, first, 8), SendBack);
+        // A note for a file in it does not let a change of the folder through.
+        assert_eq!(ask(2, before, true, CHANGE, 9), SendBack);
     }
 
     #[test]

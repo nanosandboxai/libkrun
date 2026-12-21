@@ -68,8 +68,8 @@ fn ctx() -> Context {
     }
 }
 
-fn is_stale(r: io::Result<String>) -> bool {
-    r.unwrap_err().raw_os_error() == Some(ESTALE)
+fn is_stale<T>(r: io::Result<T>) -> bool {
+    r.err().and_then(|e| e.raw_os_error()) == Some(ESTALE)
 }
 
 #[test]
@@ -825,4 +825,193 @@ fn a_listing_tells_names_as_a_lookup_does() {
     std::fs::rename(s.dir.join("f0"), s.dir.join("f0~")).unwrap();
     std::fs::write(s.dir.join("f0"), "new").unwrap();
     assert!(is_stale(s.read(listed[1].1)));
+}
+
+type Call<'a> = (&'a str, &'a dyn Fn(&Share, Inode) -> io::Result<()>);
+
+/// Calls by a path that change a file, as the guest's kernel sends them: by the inode.
+fn with_changes(test: impl Fn(&[Call])) {
+    let set = |s: &Share, inode, what, change: &dyn Fn(&mut crate::virtio::bindings::stat64)| {
+        let mut st = s.fs.getattr(ctx(), inode, None)?.0;
+        change(&mut st);
+        s.fs.setattr(ctx(), inode, st, None, what).map(drop)
+    };
+    test(&[
+        ("truncate", &|s, i| {
+            set(s, i, SetattrValid::SIZE, &|st| st.st_size = 0)
+        }),
+        ("chmod", &|s, i| {
+            set(s, i, SetattrValid::MODE, &|st| st.st_mode ^= 0o022)
+        }),
+        ("chown", &|s, i| {
+            // No such xattr is fine for the kernel, ESTALE ends the call.
+            match s.fs.removexattr(ctx(), i, c"security.capability") {
+                Err(e) if e.raw_os_error() == Some(ESTALE) => return Err(e),
+                _ => {}
+            }
+            set(s, i, SetattrValid::UID | SetattrValid::GID, &|st| {
+                (st.st_uid, st.st_gid) = (12, 34)
+            })
+        }),
+        ("utimes", &|s, i| {
+            set(s, i, SetattrValid::MTIME, &|st| st.st_mtime = 1000)
+        }),
+        ("setxattr", &|s, i| {
+            s.fs.setxattr(ctx(), i, c"user.x", b"v", 0)
+        }),
+        ("removexattr", &|s, i| {
+            s.fs.removexattr(ctx(), i, c"user.none")
+        }),
+        ("link", &|s, i| {
+            s.fs.link(ctx(), i, fuse::ROOT_ID, c"made").map(drop)
+        }),
+    ]);
+}
+
+fn state(path: &std::path::Path) -> (String, u32, std::time::SystemTime, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).unwrap();
+    let text = std::fs::read_to_string(path).unwrap();
+    (text, m.mode(), m.modified().unwrap(), m.nlink())
+}
+
+/// The host saves by renaming, and the guest's kernel still has the old inode for the
+/// name. It is the backup now, or a file with another name: that must not be changed.
+#[test]
+fn a_change_by_name_is_made_to_no_other_file() {
+    with_changes(|calls| {
+        for (what, call) in calls {
+            for linked in [false, true] {
+                let s = Share::new(&format!("change-{what}-{linked}"));
+                let at = |n: &str| s.dir.join(n);
+                std::fs::write(at("b"), "old").unwrap();
+                if linked {
+                    std::fs::hard_link(at("b"), at("a")).unwrap();
+                    s.lookup("a");
+                }
+                let old = s.lookup("b");
+                if !linked {
+                    std::fs::rename(at("b"), at("a")).unwrap();
+                }
+                std::fs::write(at("n"), "new").unwrap();
+                std::fs::rename(at("n"), at("b")).unwrap();
+                let before = state(&at("a"));
+                assert!(is_stale(call(&s, old)), "{what} {linked}");
+                assert_eq!(state(&at("a")), before, "{what} {linked}");
+                // The retry looks the name up. No second ESTALE, whatever it answers.
+                let new = s.lookup("b");
+                assert_ne!(new, old);
+                if let Err(e) = call(&s, new) {
+                    assert_ne!(e.raw_os_error(), Some(ESTALE), "{what}");
+                }
+                assert_eq!(state(&at("a")), before, "{what} {linked}");
+                // The next call is one of its own, also right after that.
+                assert!(is_stale(call(&s, old)), "{what} {linked}");
+            }
+        }
+    });
+}
+
+/// By a mount point there is no name to look up: served the second time. And a program
+/// that has the file open goes on with it, but `truncate` is by a path.
+#[test]
+fn a_change_without_a_name_is_sent_back_at_most_once() {
+    with_changes(|calls| {
+        for (what, call) in calls {
+            let s = Share::new(&format!("change-open-{what}"));
+            std::fs::write(s.dir.join("f"), "old").unwrap();
+            let f = s.lookup("f");
+            std::fs::rename(s.dir.join("f"), s.dir.join("f~")).unwrap();
+            std::fs::write(s.dir.join("f"), "new").unwrap();
+            assert!(is_stale(call(&s, f)), "{what}");
+            if let Err(e) = call(&s, f) {
+                assert_ne!(e.raw_os_error(), Some(ESTALE), "{what}");
+            }
+            let _ = std::fs::remove_file(s.dir.join("made"));
+            // Another thread has no note.
+            let by = Context { pid: 7, ..ctx() };
+            s.fs.open(by, f, false, 0).unwrap_err();
+            s.fs.open(by, f, false, 0).unwrap();
+            s.fs.sent_back.forget_all();
+            let by_path = matches!(*what, "truncate" | "link");
+            assert_eq!(is_stale(call(&s, f)), by_path, "{what}");
+        }
+    });
+}
+
+/// `chmod a b` by one thread, two names of one file, of which the host has replaced one.
+/// Each goes to the file of its name, in either order.
+#[test]
+fn a_change_of_two_names_reaches_both() {
+    use std::os::unix::fs::MetadataExt;
+    for (first, second) in [("a", "b"), ("b", "a")] {
+        let s = Share::new(&format!("two-names-{first}"));
+        let at = |n: &str| s.dir.join(n);
+        std::fs::write(at("a"), "old").unwrap();
+        std::fs::hard_link(at("a"), at("b")).unwrap();
+        let old = s.lookup("a");
+        assert_eq!(s.lookup("b"), old);
+        std::fs::write(at("n"), "new").unwrap();
+        std::fs::rename(at("n"), at("b")).unwrap();
+        let mut seconds = 1000;
+        for name in [first, second] {
+            seconds += 1000;
+            // As the guest's kernel: by what it knows, then once more after a lookup.
+            let touch = |inode| {
+                let mut st = s.fs.getattr(ctx(), inode, None).unwrap().0;
+                st.st_mtime = seconds;
+                s.fs.setattr(ctx(), inode, st, None, SetattrValid::MTIME)
+            };
+            if touch(old).is_err_and(|e| e.raw_os_error() == Some(ESTALE)) {
+                assert_eq!(errno(touch(s.lookup(name))), 0, "{first} {name}");
+            }
+            assert_eq!(std::fs::metadata(at(name)).unwrap().mtime(), seconds);
+        }
+        let of = |n: &str| std::fs::metadata(at(n)).unwrap().mtime();
+        assert_eq!((of(first), of(second)), (2000, 3000));
+    }
+}
+
+/// One thread: `chmod 600 a`, then `truncate("b", 0)`, two names of one file, of which
+/// the host has replaced `b`. The note of the first call does not cover the second.
+#[test]
+fn the_note_of_one_change_does_not_cover_the_next() {
+    let s = Share::new("chmod-truncate");
+    let at = |n: &str| s.dir.join(n);
+    std::fs::write(at("a"), "old").unwrap();
+    std::fs::hard_link(at("a"), at("b")).unwrap();
+    let old = s.lookup("a");
+    assert_eq!(s.lookup("b"), old);
+    std::fs::write(at("n"), "new").unwrap();
+    std::fs::rename(at("n"), at("b")).unwrap();
+    let mut st = s.fs.getattr(ctx(), old, None).unwrap().0;
+    // chmod a: sent back, as `b` no longer leads to it; the retry finds `a` again.
+    st.st_mode = (st.st_mode & !0o777) | 0o600;
+    let chmod = |inode| s.fs.setattr(ctx(), inode, st, None, SetattrValid::MODE);
+    assert!(is_stale(chmod(old)));
+    assert_eq!(s.lookup("a"), old);
+    assert_eq!(errno(chmod(old)), 0);
+    // truncate b, by what the guest still knows for it: sent back as well.
+    st.st_size = 0;
+    let truncate = |inode| s.fs.setattr(ctx(), inode, st, None, SetattrValid::SIZE);
+    assert!(is_stale(truncate(old)));
+    let new = s.lookup("b");
+    assert_eq!(errno(truncate(new)), 0);
+    assert_eq!(std::fs::read_to_string(at("a")).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(at("b")).unwrap(), "");
+}
+
+/// A symlink that the host replaced leads on to the new place.
+#[test]
+fn a_path_goes_on_through_what_is_there_now() {
+    let s = Share::new("path");
+    let at = |n: &str| s.dir.join(n);
+    std::os::unix::fs::symlink("one", at("l")).unwrap();
+    let l = s.lookup("l");
+    assert_eq!(s.fs.readlink(ctx(), l).unwrap(), b"one");
+    std::os::unix::fs::symlink("two", at("n")).unwrap();
+    std::fs::rename(at("n"), at("l")).unwrap();
+    let e = |e| s.fs.inode_error(ctx(), l, e).raw_os_error();
+    assert_eq!(s.fs.readlink(ctx(), l).map_err(e), Err(Some(ESTALE)));
+    assert_eq!(s.fs.readlink(ctx(), s.lookup("l")).unwrap(), b"two");
 }

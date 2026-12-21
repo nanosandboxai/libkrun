@@ -1282,6 +1282,44 @@ impl PassthroughFs {
         self.sent_back.answer(request, stale, path)
     }
 
+    /// Before a request that changes a file by its inode, or gives it another name: does
+    /// the guest's name still lead there? The inode can also be a backup by now, or have
+    /// another name in the share, and the change would be made to that. `by_name` is said
+    /// where only a path can have led here; the guest's kernel repeats those calls, but not
+    /// one of a program that has the file open. `more`: see `Kind::Change`.
+    fn check_change(
+        &self,
+        ctx: &Context,
+        inode: Inode,
+        by_name: bool,
+        more: bool,
+    ) -> io::Result<()> {
+        let data = self.inodes.read().unwrap().get(&inode).cloned();
+        let data = data.ok_or_else(ebadf)?;
+        let open = data
+            .open
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| h.strong_count() > 0);
+        // A FIFO, a socket or a device that is open is not known here.
+        let known = matches!(data.kind, libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK);
+        let stale = (by_name || known && !open) && self.moved(inode);
+        match self.answer(ctx, inode, stale, Kind::Change { more }) {
+            Answer::SendBack => Err(io::Error::from_raw_os_error(bindings::LINUX_ESTALE)),
+            Answer::Serve | Answer::ServeRetry => Ok(()),
+        }
+    }
+
+    /// The same before a path goes on through a symlink.
+    fn check_link(&self, ctx: &Context, inode: Inode) -> io::Result<()> {
+        let stale = self.moved(inode);
+        if stale && self.answer(ctx, inode, true, Kind::Other) == Answer::SendBack {
+            return Err(io::Error::from_raw_os_error(bindings::LINUX_ESTALE));
+        }
+        Ok(())
+    }
+
     /// Whether the host moved the inode, or a folder above it, away from a name that the
     /// guest's kernel may still follow to it: an editor renamed the file to its backup and
     /// wrote a new one, a build replaced a folder. The guest would work on the wrong file
@@ -2408,6 +2446,10 @@ impl FileSystem for PassthroughFs {
         handle: Option<Handle>,
         valid: SetattrValid,
     ) -> io::Result<(bindings::stat64, Duration)> {
+        // ftruncate says its handle, so without one it is truncate, by a path.
+        if handle.is_none() {
+            self.check_change(&ctx, inode, valid.contains(SetattrValid::SIZE), false)?;
+        }
         // If we have a handle then use it otherwise get a new fd from the inode.
         let ihandle = if let Some(handle) = handle {
             let hd = self
@@ -2738,6 +2780,7 @@ impl FileSystem for PassthroughFs {
         newname: &CStr,
     ) -> io::Result<Entry> {
         self.room_to_make(newname)?;
+        self.check_change(&ctx, inode, true, true)?;
         let orig_c_path = match self.inode_to_handle(inode, false)? {
             InodeHandle::Path(c_path) => c_path,
             InodeHandle::Fd(_) => return Err(ebadf()),
@@ -2756,6 +2799,7 @@ impl FileSystem for PassthroughFs {
             )
         };
         if res == 0 {
+            self.sent_back.done(ctx.pid as u32);
             self.entry(ctx, newparent, newname)
         } else {
             Err(linux_error(io::Error::last_os_error()))
@@ -2804,7 +2848,8 @@ impl FileSystem for PassthroughFs {
         }
     }
 
-    fn readlink(&self, _ctx: Context, inode: Inode) -> io::Result<Vec<u8>> {
+    fn readlink(&self, ctx: Context, inode: Inode) -> io::Result<Vec<u8>> {
+        self.check_link(&ctx, inode)?;
         let mut buf = vec![0; libc::PATH_MAX as usize];
 
         let res = match self.inode_to_handle(inode, true)? {
@@ -2952,7 +2997,7 @@ impl FileSystem for PassthroughFs {
 
     fn setxattr(
         &self,
-        _ctx: Context,
+        ctx: Context,
         inode: Inode,
         name: &CStr,
         value: &[u8],
@@ -2971,6 +3016,8 @@ impl FileSystem for PassthroughFs {
         if name.to_bytes().starts_with(MACOS_XATTR_PREFIX) {
             return Err(linux_error(io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
         }
+
+        self.check_change(&ctx, inode, false, false)?;
 
         let mut mflags: i32 = 0;
         if (flags as i32) & bindings::LINUX_XATTR_CREATE != 0 {
@@ -3156,7 +3203,7 @@ impl FileSystem for PassthroughFs {
         }
     }
 
-    fn removexattr(&self, _ctx: Context, inode: Inode, name: &CStr) -> io::Result<()> {
+    fn removexattr(&self, ctx: Context, inode: Inode, name: &CStr) -> io::Result<()> {
         if !self.cfg.xattr {
             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
         }
@@ -3170,6 +3217,10 @@ impl FileSystem for PassthroughFs {
         if name.to_bytes().starts_with(MACOS_XATTR_PREFIX) {
             return Err(linux_error(io::Error::from_raw_os_error(libc::ENODATA)));
         }
+
+        // chown and the like do this first, in the same call.
+        let more = name.to_bytes() == b"security.capability";
+        self.check_change(&ctx, inode, false, more)?;
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = match self.inode_to_handle(inode, true)? {

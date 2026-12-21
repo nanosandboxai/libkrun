@@ -1,8 +1,10 @@
 //! How much memory the file servers of a VM may use for what the guest knows.
 //!
-//! The guest decides when it forgets a file, and the server has to remember it as long. An
-//! honest kernel needs more memory for a file than the server does, so with as much as the
-//! VM has, it runs out first. It has one budget for all shares, as a process has one VM.
+//! The guest decides when it forgets a file, and the server has to remember it as long. A
+//! guest's kernel needs about 1.1 KiB for a file it knows, the server about 0.8 KiB with a
+//! short name, more with long names and hard links. So a guest that knows very many files
+//! usually runs out of memory before the server does; a share with many long names can
+//! reach the limit first. It has one budget for all shares, as a process has one VM.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

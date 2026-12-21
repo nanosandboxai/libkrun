@@ -1039,6 +1039,39 @@ impl PassthroughFs {
         self.sent_back.answer(request, stale, path)
     }
 
+    /// Before a request that changes a file by its inode, or gives it another name: does
+    /// the guest's name still lead there? The inode can also be a backup by now, or have
+    /// another name in the share, and the change would be made to that. `by_name` is said
+    /// where only a path can have led here; the guest's kernel repeats those calls, but not
+    /// one of a program that has the file open. `more`: see `Kind::Change`.
+    fn check_change(
+        &self,
+        ctx: &Context,
+        inode: Inode,
+        by_name: bool,
+        more: bool,
+    ) -> io::Result<()> {
+        let data = self.inodes.read().unwrap().get(&inode).cloned();
+        let data = data.ok_or_else(ebadf)?;
+        let open = data.open.load(Ordering::Relaxed) > 0;
+        // A FIFO, a socket or a device that is open is not known here.
+        let known = matches!(data.kind, libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK);
+        let stale = (by_name || known && !open) && self.moved(inode);
+        match self.answer(ctx, inode, stale, Kind::Change { more }) {
+            Answer::SendBack => Err(io::Error::from_raw_os_error(libc::ESTALE)),
+            Answer::Serve | Answer::ServeRetry => Ok(()),
+        }
+    }
+
+    /// The same before a path goes on through a symlink.
+    fn check_link(&self, ctx: &Context, inode: Inode) -> io::Result<()> {
+        let stale = self.moved(inode);
+        if stale && self.answer(ctx, inode, true, Kind::Other) == Answer::SendBack {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        Ok(())
+    }
+
     /// Whether the host moved the inode, or a folder above it, away from a name that the
     /// guest's kernel may still follow to it: an editor renamed the file to its backup and
     /// wrote a new one, a build replaced a folder. The guest would work on the wrong file
@@ -1772,6 +1805,10 @@ impl FileSystem for PassthroughFs {
         handle: Option<Handle>,
         valid: SetattrValid,
     ) -> io::Result<(libc::stat64, Duration)> {
+        // ftruncate says its handle, so without one it is truncate, by a path.
+        if handle.is_none() {
+            self.check_change(&ctx, inode, valid.contains(SetattrValid::SIZE), false)?;
+        }
         let inode_data = self.inode_or_open(inode)?;
 
         enum Data {
@@ -1990,6 +2027,7 @@ impl FileSystem for PassthroughFs {
         newname: &CStr,
     ) -> io::Result<Entry> {
         self.room_to_make(newname)?;
+        self.check_change(&ctx, inode, true, true)?;
         let data = self.shared_inode(inode)?;
         let new_inode = self.shared_inode(newparent)?;
 
@@ -2007,6 +2045,7 @@ impl FileSystem for PassthroughFs {
             )
         };
         if res == 0 {
+            self.sent_back.done(ctx.pid as u32);
             self.entry(ctx, newparent, newname)
         } else {
             Err(io::Error::last_os_error())
@@ -2040,7 +2079,8 @@ impl FileSystem for PassthroughFs {
         }
     }
 
-    fn readlink(&self, _ctx: Context, inode: Inode) -> io::Result<Vec<u8>> {
+    fn readlink(&self, ctx: Context, inode: Inode) -> io::Result<Vec<u8>> {
+        self.check_link(&ctx, inode)?;
         let data = self.inode_or_open(inode)?;
 
         let mut buf = vec![0; libc::PATH_MAX as usize];
@@ -2188,7 +2228,7 @@ impl FileSystem for PassthroughFs {
 
     fn setxattr(
         &self,
-        _ctx: Context,
+        ctx: Context,
         inode: Inode,
         name: &CStr,
         value: &[u8],
@@ -2197,6 +2237,8 @@ impl FileSystem for PassthroughFs {
         if !self.cfg.xattr {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
         }
+
+        self.check_change(&ctx, inode, false, false)?;
 
         // The f{set,get,remove,list}xattr functions don't work on an fd opened with `O_PATH` so we
         // need to get a new fd. This doesn't work for symlinks, so we use the l* family of
@@ -2329,10 +2371,14 @@ impl FileSystem for PassthroughFs {
         }
     }
 
-    fn removexattr(&self, _ctx: Context, inode: Inode, name: &CStr) -> io::Result<()> {
+    fn removexattr(&self, ctx: Context, inode: Inode, name: &CStr) -> io::Result<()> {
         if !self.cfg.xattr {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
         }
+
+        // chown and the like do this first, in the same call.
+        let more = name.to_bytes() == b"security.capability";
+        self.check_change(&ctx, inode, false, more)?;
 
         // The f{set,get,remove,list}xattr functions don't work on an fd opened with `O_PATH` so we
         // need to get a new fd. This doesn't work for symlinks, so we use the l* family of
