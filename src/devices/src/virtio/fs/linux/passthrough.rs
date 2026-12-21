@@ -814,7 +814,7 @@ impl PassthroughFs {
             }
         }
 
-        debug!("lookup: {}, inode: {:?}", name.to_str().unwrap(), inode);
+        debug!("lookup: {}, inode: {:?}", name.to_string_lossy(), inode);
 
         Ok(Entry {
             inode,
@@ -2478,6 +2478,10 @@ impl FileSystem for PassthroughFs {
 #[cfg(test)]
 #[path = "../stale_tests.rs"]
 mod stale_tests;
+
+#[cfg(test)]
+#[path = "../share_tests.rs"]
+mod share_tests;
 
 #[cfg(test)]
 mod tests {

@@ -805,9 +805,7 @@ impl PassthroughFs {
     }
 
     fn name_to_path(&self, parent: Inode, name: &CStr) -> io::Result<CString> {
-        // Reject traversal / separator components from a (possibly raw-FUSE)
-        // client: a legitimate kernel FUSE client never sends "", ".", "..", or a
-        // name containing '/', so accepting them only enables escaping the share.
+        // Plain names only.
         let nb = name.to_bytes();
         if nb.is_empty() || nb == b"." || nb == b".." || nb.contains(&b'/') {
             return Err(einval());
@@ -825,13 +823,10 @@ impl PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        let cstr = CString::new(format!(
-            "/.vol/{}/{}/{}",
-            data.dev,
-            data.ino,
-            name.to_string_lossy()
-        ))
-        .map_err(|_| einval())?;
+        // As the bytes they are: two names that are not UTF-8 are not the same.
+        let mut path = format!("/.vol/{}/{}/", data.dev, data.ino).into_bytes();
+        path.extend_from_slice(name.to_bytes());
+        let cstr = CString::new(path).map_err(|_| einval())?;
         debug!("name_to_path: path={}", cstr.to_string_lossy());
         Ok(cstr)
     }
@@ -972,7 +967,7 @@ impl PassthroughFs {
         debug!(
             "lookup: inode={} path={}",
             st.st_ino,
-            c_path.to_str().unwrap()
+            c_path.to_string_lossy()
         );
 
         let mut attr_flags: u32 = 0;
@@ -3241,3 +3236,7 @@ impl FileSystem for PassthroughFs {
 #[cfg(test)]
 #[path = "../stale_tests.rs"]
 mod stale_tests;
+
+#[cfg(test)]
+#[path = "../share_tests.rs"]
+mod share_tests;

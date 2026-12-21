@@ -198,7 +198,10 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
 
-        let name = bytes_to_cstr(buf.as_ref())?;
+        let name = match entry_name(buf.as_ref())? {
+            Ok(name) => name,
+            Err(e) => return reply_error(e, in_header.unique, w),
+        };
 
         match self
             .fs
@@ -332,11 +335,16 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let extensions = get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
 
+        let name = match entry_name(name)? {
+            Ok(name) => name,
+            Err(e) => return reply_error(e, in_header.unique, w),
+        };
+
         match self.fs.symlink(
             Context::from(in_header),
             bytes_to_cstr(linkname)?,
             in_header.nodeid.into(),
-            bytes_to_cstr(name)?,
+            name,
             extensions,
         ) {
             Ok(entry) => {
@@ -367,10 +375,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
 
+        let name = match entry_name(name)? {
+            Ok(name) => name,
+            Err(e) => return reply_error(e, in_header.unique, w),
+        };
+
         match self.fs.mknod(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(name)?,
+            name,
             mode,
             rdev,
             umask,
@@ -402,10 +415,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
 
+        let name = match entry_name(name)? {
+            Ok(name) => name,
+            Err(e) => return reply_error(e, in_header.unique, w),
+        };
+
         match self.fs.mkdir(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(name)?,
+            name,
             mode,
             umask,
             extensions,
@@ -427,11 +445,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
-        match self.fs.unlink(
-            Context::from(in_header),
-            in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
-        ) {
+        let name = match entry_name(&name)? {
+            Ok(name) => name,
+            Err(e) => return reply_error(e, in_header.unique, w),
+        };
+
+        match self
+            .fs
+            .unlink(Context::from(in_header), in_header.nodeid.into(), name)
+        {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -445,11 +467,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
-        match self.fs.rmdir(
-            Context::from(in_header),
-            in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
-        ) {
+        let name = match entry_name(&name)? {
+            Ok(name) => name,
+            Err(e) => return reply_error(e, in_header.unique, w),
+        };
+
+        match self
+            .fs
+            .rmdir(Context::from(in_header), in_header.nodeid.into(), name)
+        {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -481,12 +507,21 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let (oldname, newname) = buf.split_at(split_pos);
 
+        let oldname = match entry_name(oldname)? {
+            Ok(name) => name,
+            Err(e) => return reply_error(e, in_header.unique, w),
+        };
+        let newname = match entry_name(newname)? {
+            Ok(name) => name,
+            Err(e) => return reply_error(e, in_header.unique, w),
+        };
+
         match self.fs.rename(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(oldname)?,
+            oldname,
             newdir.into(),
-            bytes_to_cstr(newname)?,
+            newname,
             flags,
         ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
@@ -520,11 +555,16 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
+        let name = match entry_name(&name)? {
+            Ok(name) => name,
+            Err(e) => return reply_error(e, in_header.unique, w),
+        };
+
         match self.fs.link(
             Context::from(in_header),
             oldnodeid.into(),
             in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
+            name,
         ) {
             Ok(entry) => {
                 let out = EntryOut::from(entry);
@@ -1201,10 +1241,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
 
+        let name = match entry_name(name)? {
+            Ok(name) => name,
+            Err(e) => return reply_error(e, in_header.unique, w),
+        };
+
         match self.fs.create(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(name)?,
+            name,
             mode,
             kill_priv,
             flags,
@@ -1559,6 +1604,24 @@ fn reply_error(e: io::Error, unique: u64, mut w: Writer) -> Result<usize> {
     Ok(w.bytes_written())
 }
 
+/// The longest name, as on Linux and macOS.
+const NAME_MAX: usize = 255;
+
+/// The name of an entry in a folder, if it is a plain name of a length that file systems
+/// take, or the error for the guest.
+fn entry_name(buf: &[u8]) -> Result<io::Result<&CStr>> {
+    let name = bytes_to_cstr(buf)?;
+    let bytes = name.to_bytes();
+    if matches!(bytes, b"" | b"." | b"..") || bytes.contains(&b'/') {
+        return Ok(Err(einval()));
+    }
+    if bytes.len() > NAME_MAX {
+        let e = io::Error::from_raw_os_error(libc::ENAMETOOLONG);
+        return Ok(Err(linux_error(e)));
+    }
+    Ok(Ok(name))
+}
+
 fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {
     // Convert to a `CStr` first so that we can drop the '\0' byte at the end
     // and make sure there are no interior '\0' bytes.
@@ -1733,4 +1796,41 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
     }
 
     Ok(extensions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_names_are_entries() {
+        for name in [
+            &b"f\0"[..],
+            b"...\0",
+            b"..f\0",
+            b".git\0",
+            b"a b\\c\0",
+            b"\xff\0",
+        ] {
+            assert!(entry_name(name).unwrap().is_ok(), "{name:?}");
+        }
+        for name in [
+            &b"\0"[..],
+            b".\0",
+            b"..\0",
+            b"/\0",
+            b"/etc\0",
+            b"../f\0",
+            b"d/f\0",
+            b"d/..\0",
+        ] {
+            let e = entry_name(name).unwrap().unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(22), "{name:?}");
+        }
+        assert!(entry_name(b"no end").is_err());
+        let long = |n: usize| [vec![b'x'; n], vec![0]].concat();
+        assert!(entry_name(&long(255)).unwrap().is_ok());
+        let e = entry_name(&long(256)).unwrap().unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(36));
+    }
 }
