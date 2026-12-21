@@ -660,3 +660,35 @@ fn only_a_lookup_proves_a_name() {
     change("c", "and once again b");
     assert!(is_stale(s.read(b)));
 }
+
+/// The host deletes a folder that the guest has open, more than once.
+#[test]
+fn listings_of_a_deleted_folder_are_apart() {
+    let s = Share::new("listing");
+    std::fs::create_dir(s.dir.join("d")).unwrap();
+    let d = s.lookup("d");
+    let open = |pid| {
+        let ctx = Context { pid, ..ctx() };
+        s.fs.opendir(ctx, d, 0).map(|(h, _)| h.unwrap())
+    };
+    let list = |h| {
+        let mut n = 0;
+        let r = s.fs.readdir(ctx(), d, h, 4096, 0, |_| {
+            n += 1;
+            Ok(24)
+        });
+        r.map(|()| n)
+    };
+    let first = open(1).unwrap();
+    std::fs::remove_dir(s.dir.join("d")).unwrap();
+    // By another program that still has it as its working directory.
+    assert_eq!(errno(open(2)), ESTALE);
+    if let Ok(second) = open(2) {
+        // Linux says that a deleted folder is gone; it does not hang or mix them up.
+        let _ = list(second);
+        s.fs.releasedir(ctx(), d, 0, second).unwrap();
+    }
+    assert!(list(first).is_ok() || cfg!(target_os = "linux"));
+    s.fs.getattr(ctx(), d, None).unwrap();
+    s.fs.releasedir(ctx(), d, 0, first).unwrap();
+}

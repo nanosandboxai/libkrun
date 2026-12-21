@@ -3,8 +3,10 @@ use std::ffi::{CStr, CString};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// How long after an ESTALE the guest's kernel can still come back with the retry.
-const RETRY_WITHIN: Duration = Duration::from_secs(1);
+/// How long after an ESTALE the guest's kernel can still come back with the retry. It does
+/// at once, but requests are served one after the other, and an fsync before it can take
+/// a while.
+const RETRY_WITHIN: Duration = Duration::from_secs(5);
 
 const MAX_SENT_BACK: usize = 1024;
 

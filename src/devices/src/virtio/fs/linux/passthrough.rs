@@ -183,6 +183,17 @@ fn version(st: &libc::stat64) -> Version {
 }
 
 fn stat(f: &File) -> io::Result<libc::stat64> {
+    stat_with(f, 0)
+}
+
+/// What the kernel knows, without asking a server: on a network file system it would have
+/// to write back everything first.
+fn stat_cached(f: &File) -> io::Result<libc::stat64> {
+    const AT_STATX_DONT_SYNC: libc::c_int = 0x4000;
+    stat_with(f, AT_STATX_DONT_SYNC)
+}
+
+fn stat_with(f: &File, flags: libc::c_int) -> io::Result<libc::stat64> {
     let mut st = MaybeUninit::<libc::stat64>::zeroed();
 
     // Safe because this is a constant value and a valid C string.
@@ -195,7 +206,7 @@ fn stat(f: &File) -> io::Result<libc::stat64> {
             f.as_raw_fd(),
             pathname.as_ptr(),
             st.as_mut_ptr(),
-            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW | flags,
         )
     };
     if res >= 0 {
@@ -718,7 +729,7 @@ impl PassthroughFs {
     /// See `Told::wrote()`.
     fn guest_wrote(&self, inode: Inode, file: &File, end: u64) {
         let data = self.inodes.read().unwrap().get(&inode).cloned();
-        if let (Some(data), Ok(st)) = (data, stat(file)) {
+        if let (Some(data), Ok(st)) = (data, stat_cached(file)) {
             data.told.wrote(end, version(&st));
         }
     }
@@ -988,8 +999,9 @@ impl PassthroughFs {
             self.open_inode(inode, flags as i32)?
         };
         if flags as i32 & libc::O_TRUNC != 0 {
+            let st = stat_cached(&file)?;
             if let Some(data) = self.inodes.read().unwrap().get(&inode) {
-                data.told.emptied(version(&stat(&file)?));
+                data.told.emptied(version(&st));
             }
         }
 

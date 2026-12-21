@@ -752,10 +752,14 @@ impl PassthroughFs {
     /// descriptor of it, as for a file the guest itself removes. The guest's kernel does not
     /// say which open file fstat, fchmod and the like are for, and repeats none of them.
     fn gone_while_open(&self, data: &InodeData, path: &CStr) -> bool {
-        let open = data.open.lock().unwrap().iter().find_map(Weak::upgrade);
-        let Some(open) = open else {
-            return false;
+        let open: Vec<_> = {
+            let mut open = data.open.lock().unwrap();
+            open.retain(|h| h.strong_count() > 0);
+            open.iter().filter_map(Weak::upgrade).collect()
         };
+        if open.is_empty() {
+            return false;
+        }
         let mut st = MaybeUninit::<bindings::stat64>::zeroed();
         // Safe because the kernel only writes to `st`, and we check the return value.
         if unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) } == 0
@@ -763,11 +767,15 @@ impl PassthroughFs {
         {
             return false;
         }
-        // Safe because the descriptor is open, and we check the return value.
-        let fd = unsafe {
-            let file = open.file.read().unwrap();
-            libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0)
-        };
+        // One for reading and writing serves every request.
+        let files: Vec<_> = open.iter().map(|h| h.file.read().unwrap()).collect();
+        // Safe because the descriptors are open, and we check the return values.
+        let both = files.iter().find(|f| {
+            let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+            flags >= 0 && flags & libc::O_ACCMODE == libc::O_RDWR
+        });
+        let file = both.unwrap_or(&files[0]);
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if fd < 0 {
             return false;
         }
@@ -787,7 +795,10 @@ impl PassthroughFs {
         let data = Arc::new(data);
         if let Some(inode) = self.inodes.read().unwrap().get(&data.inode) {
             let mut open = inode.open.lock().unwrap();
-            open.retain(|h| h.strong_count() > 0);
+            // Not at each open: there may be many handles. The room doubles when needed.
+            if open.len() == open.capacity() {
+                open.retain(|h| h.strong_count() > 0);
+            }
             open.push(Arc::downgrade(&data));
         }
         self.handles.write().unwrap().insert(handle, data);
@@ -854,7 +865,14 @@ impl PassthroughFs {
                 )
             },
             // Check if we have recently unlinked the inode and kept open a file descriptor to it.
-            InodeHandle::Fd(fd) => unsafe { libc::dup(fd) },
+            // A folder is opened anew, or two listings of it would share their position.
+            InodeHandle::Fd(fd) => unsafe {
+                let own = libc::openat(fd, c".".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                match own {
+                    -1 => libc::dup(fd),
+                    own => own,
+                }
+            },
         };
         if fd < 0 {
             return Err(linux_error(io::Error::last_os_error()));
