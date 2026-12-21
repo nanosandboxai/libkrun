@@ -189,6 +189,17 @@ fn version(st: &libc::stat64) -> Version {
     }
 }
 
+/// The last eighth of the descriptors this process may have, at most 1024.
+fn first_for_handles() -> RawFd {
+    let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
+    // Safe because the kernel only writes to `limit`, and zeroed is a value of it.
+    let limit = unsafe {
+        libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr());
+        limit.assume_init().rlim_cur
+    };
+    RawFd::try_from(limit - (limit / 8).min(1024)).unwrap_or(RawFd::MAX)
+}
+
 fn stat(f: &File) -> io::Result<libc::stat64> {
     stat_with(f, 0)
 }
@@ -493,6 +504,9 @@ pub struct PassthroughFs {
     /// Where the names led that the guest looked up.
     names: Names,
     budget: &'static Budget,
+    /// Descriptors from here on are for files that the guest opens. The others are one for
+    /// each file it knows.
+    first_for_handles: RawFd,
     /// Where the share is now.
     root: RwLock<Vec<u8>>,
     announce_submounts: AtomicBool,
@@ -568,6 +582,7 @@ impl PassthroughFs {
             sent_back: SentBack::default(),
             names: Names::new(&budget::VM),
             budget: &budget::VM,
+            first_for_handles: first_for_handles(),
             root: RwLock::default(),
             announce_submounts: AtomicBool::new(false),
             my_uid,
@@ -842,6 +857,10 @@ impl PassthroughFs {
             // There is a possible race here where 2 threads end up adding the same file
             // into the inode list.  However, since each of those will get a unique Inode
             // value and unique file descriptors this shouldn't be that much of a problem.
+            // Its descriptor stays. The system gives the lowest number that is free.
+            if f.as_raw_fd() >= self.first_for_handles {
+                return Err(io::Error::from_raw_os_error(libc::ENFILE));
+            }
             let room = self.budget.take(size_of::<InodeData>() + budget::INODE)?;
             let inode = self.inode_alloc.next();
             self.inodes.write().unwrap().insert(

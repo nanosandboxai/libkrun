@@ -311,6 +311,57 @@ fn a_guest_that_forgets_nothing_runs_out_of_room() {
     assert_eq!(budget.used(), 0);
 }
 
+/// The server has a descriptor for each file that the guest knows. When they run out, a
+/// new file is an error, and those the guest knows can still be opened. In a process of
+/// its own, as the limit is that of the process.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_guest_knows_as_many_files_as_there_are_descriptors() {
+    const CHILD: &str = "KRUN_TEST_DESCRIPTORS";
+    let name = std::thread::current().name().unwrap().to_owned();
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let out = child.args(["--exact", &name]).env(CHILD, "1").output();
+        let out = out.unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        return;
+    }
+    let limit = |soft| {
+        let l = libc::rlimit {
+            rlim_cur: soft,
+            rlim_max: 20_000,
+        };
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) }, 0);
+    };
+    for (soft, known) in [(12_000, 10_000), (1_000, 875)] {
+        limit(soft);
+        let s = Share::new("descriptors");
+        for i in 0..10_000 {
+            std::fs::write(s.dir.join(i.to_string()), "").unwrap();
+        }
+        let lookup = |i: usize| {
+            let name = CString::new(i.to_string()).unwrap();
+            s.fs.lookup(ctx(), fuse::ROOT_ID, &name)
+        };
+        let all: Vec<_> = (0..10_000).map_while(|i| lookup(i).ok()).collect();
+        assert!((known - 30..=known).contains(&all.len()), "{}", all.len());
+        if all.len() < 10_000 {
+            let e = lookup(9_999).map(|_| ()).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ENFILE));
+            assert!(lookup(1).is_ok());
+            let first = all.iter().take(100);
+            let opened = first.map(|e| s.fs.open(ctx(), e.inode, false, 0).map(|_| ()));
+            assert!(opened.collect::<io::Result<Vec<_>>>().is_ok());
+            s.fs.batch_forget(ctx(), all[500..].iter().map(|e| (e.inode, 1)).collect());
+            assert!(lookup(9_999).is_ok());
+        }
+    }
+}
+
 /// A handle is good for the inode it was opened on, as it was opened, until it is closed,
 /// and no number is used twice.
 #[test]
