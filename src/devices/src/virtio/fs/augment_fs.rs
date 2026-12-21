@@ -166,8 +166,8 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
     type Inode = Inode;
     type Handle = Handle;
 
-    fn inode_error(&self, ctx: Context, e: io::Error) -> io::Error {
-        self.inner.inode_error(ctx, e)
+    fn inode_error(&self, ctx: Context, inode: Inode, e: io::Error) -> io::Error {
+        self.inner.inode_error(ctx, inode, e)
     }
 
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {

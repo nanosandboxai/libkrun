@@ -104,11 +104,11 @@ fn a_deleted_file_that_is_still_open_can_be_opened_again() {
 fn by_descriptor(s: &Share, inode: Inode, handle: Handle) {
     let get = |h| {
         s.fs.getattr(ctx(), inode, h)
-            .map_err(|e| s.fs.inode_error(ctx(), e))
+            .map_err(|e| s.fs.inode_error(ctx(), inode, e))
     };
     let set = |st, what| {
         let r = s.fs.setattr(ctx(), inode, st, None, what);
-        r.map_err(|e| s.fs.inode_error(ctx(), e)).unwrap()
+        r.map_err(|e| s.fs.inode_error(ctx(), inode, e)).unwrap()
     };
     let mut st = get(None).unwrap().0;
     st.st_mode = (st.st_mode & !0o777) | 0o640;
@@ -457,10 +457,144 @@ fn a_request_for_a_file_that_is_gone_is_sent_back_once() {
     std::fs::remove_file(s.dir.join("f")).unwrap();
     let stat = || {
         let e = s.fs.getattr(ctx(), inode, None).unwrap_err();
-        s.fs.inode_error(ctx(), e).raw_os_error()
+        s.fs.inode_error(ctx(), inode, e).raw_os_error()
     };
     assert_eq!(
         [stat(), stat(), stat()],
         [Some(ESTALE), Some(ENOENT), Some(ENOENT)]
     );
+}
+
+/// The host saves right after the guest has changed the size itself, or before the guest
+/// does without having seen it: the next open must notice.
+#[test]
+fn a_save_on_the_host_is_seen_after_the_guest_wrote() {
+    let s = Share::new("both-write");
+    let f = s.dir.join("f");
+    let host = |text: &str| std::fs::write(&f, text).unwrap();
+    host("text");
+    let inode = s.lookup("f");
+    let open = |flags| s.fs.open(ctx(), inode, false, flags).unwrap().0.unwrap();
+    // The guest comes back after an ESTALE and is told.
+    let seen = |what: &str, text: &str| {
+        assert!(is_stale(s.read(inode)), "{what}");
+        assert_eq!(s.lookup("f"), inode);
+        assert_eq!(s.read(inode).unwrap(), text, "{what}");
+    };
+    let handle = open(2);
+    let write = |text: &'static str, at: u64, flags: u32| {
+        let r = Bytes(text.as_bytes());
+        let n = text.len() as u32;
+        let done =
+            s.fs.write(ctx(), inode, handle, r, n, at, None, false, false, flags);
+        assert_eq!(done.unwrap(), text.len());
+    };
+
+    write("TEXT more", 0, 0);
+    assert_eq!(s.read(inode).unwrap(), "TEXT more");
+    host("saved, and longer");
+    seen("after a write", "saved, and longer");
+
+    let mut st = s.fs.getattr(ctx(), inode, None).unwrap().0;
+    st.st_size = 5;
+    let size = SetattrValid::SIZE;
+    s.fs.setattr(ctx(), inode, st, Some(handle), size).unwrap();
+    assert_eq!(s.read(inode).unwrap(), "saved");
+    host("saved once more");
+    seen("after a truncate", "saved once more");
+
+    let empty = open(1 | 0o1000);
+    assert_eq!(s.read(inode).unwrap(), "");
+    host("and again");
+    seen("after O_TRUNC", "and again");
+    s.fs.release(ctx(), inode, 0, empty, false, false, None)
+        .unwrap();
+
+    s.fs.fallocate(ctx(), inode, handle, 0, 0, 12).unwrap();
+    assert_eq!(s.read(inode).unwrap(), "and again\0\0\0");
+    host("after the allocation");
+    seen("after fallocate", "after the allocation");
+
+    // The host was first: the guest's kernel has the append at the old end.
+    host("a much longer text than before");
+    write("+", 20, 0o2000);
+    seen("append to a longer file", "a much longer text than before+");
+    host("short");
+    write("+", 31, 0o2000);
+    seen("append to a shorter file", "short+");
+}
+
+struct Bytes(&'static [u8]);
+
+impl io::Read for Bytes {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        unreachable!()
+    }
+}
+
+impl ZeroCopyReader for Bytes {
+    fn read_to(&mut self, f: &File, n: usize, at: u64) -> io::Result<usize> {
+        std::os::unix::fs::FileExt::write_at(f, &self.0[..n], at)
+    }
+
+    fn append_to(&mut self, mut f: &File, n: usize) -> io::Result<usize> {
+        use std::io::{Seek, Write};
+        f.seek(io::SeekFrom::End(0))?;
+        f.write(&self.0[..n])
+    }
+}
+
+/// A folder is not known by the entries `.` and `..` that a listing looks up.
+#[test]
+fn a_folder_has_only_its_own_name() {
+    let s = Share::new("dots");
+    std::fs::create_dir_all(s.dir.join("d/e")).unwrap();
+    let d = s.lookup("d");
+    let e = s.fs.lookup(ctx(), d, c"e").unwrap().inode;
+    let _ = s.fs.find(ctx(), d, c".");
+    let _ = s.fs.find(ctx(), e, c"..");
+    let data = s.fs.inodes.read().unwrap().get(&d).cloned().unwrap();
+    let minute = std::time::Duration::from_secs(60);
+    assert_eq!(data.told.names(minute), [(fuse::ROOT_ID, c"d".to_owned())]);
+}
+
+/// A call by path after the ESTALE of another request, and another file right after it:
+/// each gets one ESTALE, the retry none.
+#[test]
+fn the_note_is_for_its_own_call_only() {
+    let s = Share::new("note");
+    for name in ["f", "g"] {
+        std::fs::write(s.dir.join(name), "old").unwrap();
+    }
+    let (f, g) = (s.lookup("f"), s.lookup("g"));
+    let replace = |name: &str, text: &str| {
+        std::fs::write(s.dir.join("n"), text).unwrap();
+        std::fs::rename(s.dir.join("n"), s.dir.join(name)).unwrap();
+    };
+    replace("f", "new f");
+    replace("g", "new g");
+    // An open of f, whose name is gone by the time of the retry; then one of g.
+    assert!(is_stale(s.read(f)));
+    assert!(is_stale(s.read(g)));
+    let g2 = s.lookup("g");
+    replace("g", "newer g");
+    assert_eq!(
+        s.fs.open(ctx(), g2, false, 0)
+            .err()
+            .map(|e| e.raw_os_error()),
+        None
+    );
+
+    // The same with a request that is not an open first (macOS: the file is gone).
+    #[cfg(target_os = "macos")]
+    {
+        let f2 = s.lookup("f");
+        replace("f", "newer f");
+        let e = s.fs.getattr(ctx(), f2, None).unwrap_err();
+        assert_eq!(s.fs.inode_error(ctx(), f2, e).raw_os_error(), Some(ESTALE));
+        let f3 = s.lookup("f");
+        assert_eq!(s.read(f3).unwrap(), "newer f");
+        std::fs::write(s.dir.join("f"), "newer f, and longer").unwrap();
+        assert!(is_stale(s.read(f3)));
+    }
 }

@@ -33,7 +33,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::stale::{Answer, Names, SentBack, Told, Version};
+use super::super::stale::{Answer, Names, Request, SentBack, Told, Version};
 
 const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
 const SECURITY_CAPABILITY: &[u8] = b"security.capability\0";
@@ -448,6 +448,16 @@ fn fstat(
     } else {
         Err(linux_error(io::Error::last_os_error()))
     }
+}
+
+/// Without the owner and mode, which `fstat()` reads from an xattr.
+fn host_fstat(fd: RawFd) -> io::Result<bindings::stat64> {
+    let mut st = MaybeUninit::<bindings::stat64>::zeroed();
+    // Safe because the kernel only writes to `st`, and we check the return value.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
+        return Err(linux_error(io::Error::last_os_error()));
+    }
+    Ok(unsafe { st.assume_init() })
 }
 
 fn version(st: &bindings::stat64) -> Version {
@@ -992,7 +1002,10 @@ impl PassthroughFs {
         };
 
         if let Some(data) = self.inodes.read().unwrap().get(&inode) {
-            self.names.found(parent, name, inode, &data.told);
+            // Not the way back up, or a folder would be known by each one in it.
+            if !matches!(name.to_bytes(), b"." | b"..") {
+                self.names.found(parent, name, inode, &data.told);
+            }
         }
 
         Ok(Entry {
@@ -1005,9 +1018,11 @@ impl PassthroughFs {
         })
     }
 
-    fn guest_writes(&self, inode: Inode) {
-        if let Some(data) = self.inodes.read().unwrap().get(&inode) {
-            data.told.guest_writes();
+    /// See `Told::wrote()`.
+    fn guest_wrote(&self, inode: Inode, fd: RawFd, end: u64) {
+        let data = self.inodes.read().unwrap().get(&inode).cloned();
+        if let (Some(data), Ok(st)) = (data, host_fstat(fd)) {
+            data.told.wrote(end, version(&st));
         }
     }
 
@@ -1047,13 +1062,43 @@ impl PassthroughFs {
         }
     }
 
+    /// How to answer a request for `inode` when what the guest knows is `stale`.
+    fn answer(&self, ctx: &Context, inode: Inode, stale: bool, open: bool) -> Answer {
+        let data = self.inodes.read().unwrap().get(&inode).cloned();
+        let request = Request {
+            pid: ctx.pid as u32,
+            inode,
+            looked_up: data.and_then(|d| d.told.looked_up()),
+            open,
+        };
+        let path = || {
+            let mut path = Vec::new();
+            self.up_from(inode, |inode, _| {
+                path.push(inode);
+                false
+            });
+            path
+        };
+        self.sent_back.answer(request, stale, path)
+    }
+
     /// Whether the host moved the inode, or a folder above it, away from a name that the
     /// guest's kernel may still follow to it: an editor renamed the file to its backup and
     /// wrote a new one, a build replaced a folder. The guest would work on the wrong file
     /// until the name times out.
     fn moved(&self, inode: Inode) -> bool {
+        self.up_from(inode, |_, data| {
+            let names = data.told.names(self.cfg.entry_timeout);
+            let mut names = names.iter();
+            names.any(|(parent, name)| !self.leads_to(*parent, name, data))
+        })
+    }
+
+    /// Visit the inode and the folders above it, by the names the guest's kernel may still
+    /// follow, until `found` says so.
+    fn up_from(&self, inode: Inode, mut found: impl FnMut(Inode, &InodeData) -> bool) -> bool {
         let mut todo = vec![inode];
-        // At most 256 steps; what is further up than that is not checked. Folders do not
+        // At most 256 steps; what is further up than that is not visited. Folders do not
         // nest in themselves, except in what the guest was told at different times.
         for _ in 0..256 {
             let Some(inode) = todo.pop() else {
@@ -1062,12 +1107,11 @@ impl PassthroughFs {
             let Some(data) = self.inodes.read().unwrap().get(&inode).cloned() else {
                 continue;
             };
-            for (parent, name) in data.told.names(self.cfg.entry_timeout) {
-                if !self.leads_to(parent, &name, &data) {
-                    return true;
-                }
-                todo.push(parent);
+            if found(inode, &data) {
+                return true;
             }
+            let names = data.told.names(self.cfg.entry_timeout);
+            todo.extend(names.into_iter().map(|(parent, _)| parent));
         }
         false
     }
@@ -1132,7 +1176,7 @@ impl PassthroughFs {
             stale = res < 0
                 || (st.st_mode & libc::S_IFMT == libc::S_IFREG && data.told.changed(version(&st)));
         }
-        Ok(self.sent_back.open(ctx.pid as u32, stale))
+        Ok(self.answer(ctx, inode, stale, true))
     }
 
     fn do_open(
@@ -1154,7 +1198,7 @@ impl PassthroughFs {
             // Gone since the check.
             Err(e) if e.raw_os_error() == Some(bindings::LINUX_ENOENT) => {
                 if answer == Answer::Serve
-                    && self.sent_back.open(ctx.pid as u32, true) == Answer::SendBack
+                    && self.answer(ctx, inode, true, true) == Answer::SendBack
                 {
                     return Err(stale());
                 }
@@ -1167,7 +1211,10 @@ impl PassthroughFs {
         };
         let file = RwLock::new(file);
         if flags & libc::O_TRUNC != 0 {
-            self.guest_writes(inode);
+            let st = host_fstat(file.read().unwrap().as_raw_fd())?;
+            if let Some(data) = self.inodes.read().unwrap().get(&inode) {
+                data.told.emptied(version(&st));
+            }
         }
 
         // If O_TRUNC and kill_priv (OPEN_KILL_SUIDGID), clear security.capability and suid/sgid
@@ -1642,9 +1689,9 @@ impl FileSystem for PassthroughFs {
     /// "No such file" means that the host removed the file, or renamed another one over
     /// it, since the guest looked it up. ESTALE says so: the guest's kernel looks the name
     /// up again and repeats the system call, instead of failing until its entry times out.
-    fn inode_error(&self, ctx: Context, e: io::Error) -> io::Error {
+    fn inode_error(&self, ctx: Context, inode: Inode, e: io::Error) -> io::Error {
         let gone = e.raw_os_error() == Some(bindings::LINUX_ENOENT);
-        match gone && self.sent_back.other(ctx.pid as u32, true) == Answer::SendBack {
+        match gone && self.answer(&ctx, inode, true, false) == Answer::SendBack {
             true => io::Error::from_raw_os_error(bindings::LINUX_ESTALE),
             false => e,
         }
@@ -1751,7 +1798,7 @@ impl FileSystem for PassthroughFs {
                 if e.raw_os_error() == Some(bindings::LINUX_ENOENT)
                     && self.moved(parent)
                     && !self.forget_name(parent, name)
-                    && self.sent_back.other(ctx.pid as u32, true) == Answer::SendBack =>
+                    && self.answer(&ctx, parent, true, false) == Answer::SendBack =>
             {
                 return Err(io::Error::from_raw_os_error(bindings::LINUX_ESTALE));
             }
@@ -2049,8 +2096,6 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        self.guest_writes(inode);
-
         let f = data.file.read().unwrap();
         // macOS ignores `O_APPEND` for positioned writes, so the writeback of a shared
         // mapping lands at its offset like it should. The guest's own appends must land
@@ -2090,6 +2135,9 @@ impl FileSystem for PassthroughFs {
             }
         }
 
+        if let Ok(n) = &result {
+            self.guest_wrote(inode, f.as_raw_fd(), offset + *n as u64);
+        }
         result
     }
 
@@ -2185,7 +2233,6 @@ impl FileSystem for PassthroughFs {
         }
 
         if valid.contains(SetattrValid::SIZE) {
-            self.guest_writes(inode);
             // Safe because this doesn't modify any memory and we check the return value.
             match ihandle {
                 InodeHandle::Fd(fd) => {
@@ -2270,6 +2317,9 @@ impl FileSystem for PassthroughFs {
                 InodeHandle::Fd(fd) => unsafe { libc::futimens(fd, tvs.as_ptr()) },
                 InodeHandle::Path(ref c_path) => unsafe {
                     let fd = libc::open(c_path.as_ptr(), libc::O_SYMLINK | libc::O_CLOEXEC);
+                    if fd < 0 {
+                        return Err(linux_error(io::Error::last_os_error()));
+                    }
                     let res = libc::futimens(fd, tvs.as_ptr());
                     libc::close(fd);
                     res
@@ -2885,8 +2935,6 @@ impl FileSystem for PassthroughFs {
         offset: u64,
         length: u64,
     ) -> io::Result<()> {
-        self.guest_writes(inode);
-
         let data = self
             .handles
             .read()
@@ -2941,6 +2989,7 @@ impl FileSystem for PassthroughFs {
                     }
                 } else {
                     if st.st_size >= new_length {
+                        self.guest_wrote(inode, fd, offset + length);
                         return Ok(());
                     }
                     let res = unsafe { libc::ftruncate(fd, new_length) };
@@ -2970,6 +3019,7 @@ impl FileSystem for PassthroughFs {
             _ => unreachable!(),
         }
 
+        self.guest_wrote(inode, fd, if keep_size { 0 } else { offset + length });
         Ok(())
     }
 

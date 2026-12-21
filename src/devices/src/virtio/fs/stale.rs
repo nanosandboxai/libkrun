@@ -15,11 +15,33 @@ const MAX_SENT_BACK: usize = 1024;
 /// another inode, and the host may have changed that one too by then, so there is one
 /// note for each thread and not for each inode.
 ///
+/// A request belongs to the retry if it is for an inode that was looked up after the
+/// note, or for the one of the note, or for a folder above that: what the guest cannot
+/// look up is where a path starts. Anything else is another system call.
+///
 /// An open is the last request of its system call, so it uses the note up, whatever it
 /// finds. Other requests can be followed by more of the same call, so they leave the note
 /// alone, and it runs out.
 #[derive(Debug, Default)]
-pub(super) struct SentBack(Mutex<HashMap<u32, Instant>>);
+pub(super) struct SentBack(Mutex<HashMap<u32, Note>>);
+
+#[derive(Debug)]
+struct Note {
+    at: Instant,
+    /// The inode, and the folders above it.
+    path: Vec<u64>,
+}
+
+/// A request of the guest.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Request {
+    /// The thread.
+    pub(super) pid: u32,
+    pub(super) inode: u64,
+    /// When the guest looked the inode up last.
+    pub(super) looked_up: Option<Instant>,
+    pub(super) open: bool,
+}
 
 /// What to do with a request, given what the guest knows.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,28 +55,37 @@ pub(super) enum Answer {
 }
 
 impl SentBack {
-    /// How to answer a request by the guest thread `pid` when what the guest knows is
-    /// `stale`. If the guest comes back and it still is, it has no name to look up, or
-    /// means that very file: a mount point, a file it deleted while it was open, a working
-    /// directory the host moved.
-    pub(super) fn open(&self, pid: u32, stale: bool) -> Answer {
-        self.answer(pid, stale, true, Instant::now())
+    /// How to answer `request` when what the guest knows is `stale`. If the guest comes
+    /// back and it still is, it has no name to look up, or means that very file: a mount
+    /// point, a file it deleted while it was open, a working directory the host moved.
+    /// `path` is the inode and the folders above it.
+    pub(super) fn answer(
+        &self,
+        request: Request,
+        stale: bool,
+        path: impl FnOnce() -> Vec<u64>,
+    ) -> Answer {
+        self.answer_at(request, stale, path, Instant::now())
     }
 
-    /// The same for a request that is not an open.
-    pub(super) fn other(&self, pid: u32, stale: bool) -> Answer {
-        self.answer(pid, stale, false, Instant::now())
-    }
-
-    fn answer(&self, pid: u32, stale: bool, open: bool, now: Instant) -> Answer {
+    fn answer_at(
+        &self,
+        request: Request,
+        stale: bool,
+        path: impl FnOnce() -> Vec<u64>,
+        now: Instant,
+    ) -> Answer {
+        let pid = request.pid;
         let mut notes = self.0.lock().unwrap();
-        let recent = |at: &Instant| now.saturating_duration_since(*at) < RETRY_WITHIN;
-        let note = if open {
-            notes.remove(&pid)
-        } else {
-            notes.get(&pid).copied()
-        };
-        if note.is_some_and(|at| recent(&at)) {
+        let recent = |n: &Note| now.saturating_duration_since(n.at) < RETRY_WITHIN;
+        let retry = notes.get(&pid).is_some_and(|n| {
+            let again = request.looked_up.is_some_and(|at| at >= n.at);
+            recent(n) && (again || n.path.contains(&request.inode))
+        });
+        if retry {
+            if request.open {
+                notes.remove(&pid);
+            }
             return Answer::ServeRetry;
         }
         // Thread 0 is the guest's kernel itself, or a thread it has no number for: many
@@ -64,12 +95,16 @@ impl SentBack {
         }
         // A thread that finds the name gone does not come back.
         if notes.len() >= MAX_SENT_BACK {
-            notes.retain(|_, at| recent(at));
+            notes.retain(|_, n| recent(n));
         }
-        if notes.len() >= MAX_SENT_BACK {
+        if notes.len() >= MAX_SENT_BACK && !notes.contains_key(&pid) {
             return Answer::Serve;
         }
-        notes.insert(pid, now);
+        let note = Note {
+            at: now,
+            path: path(),
+        };
+        notes.insert(pid, note);
         Answer::SendBack
     }
 }
@@ -94,11 +129,13 @@ struct Name {
 
 #[derive(Debug, Default)]
 struct State {
-    /// The attributes of the last reply, unless the guest has written since, which makes
-    /// its kernel ask again.
+    /// The attributes the guest goes by: those of the last reply, and what it changed
+    /// itself since.
     version: Option<Version>,
     /// The names the guest's kernel may still follow to this inode without asking.
     names: Vec<Name>,
+    /// When the guest looked the inode up last, by any name.
+    looked_up: Option<Instant>,
 }
 
 /// What changes when a file's content does.
@@ -115,9 +152,18 @@ impl Told {
         self.0.lock().unwrap().version = Some(version);
     }
 
-    /// The guest changes the file itself.
-    pub(super) fn guest_writes(&self) {
-        self.0.lock().unwrap().version = None;
+    /// The guest wrote up to `end`, and the file is as `now`. The guest's kernel makes its
+    /// size at least that. If the file's is another, the host changed it as well, and what
+    /// is kept here then differs from the file, so that the next open finds out.
+    pub(super) fn wrote(&self, end: u64, now: Version) {
+        let mut state = self.0.lock().unwrap();
+        let size = state.version.map_or(now.size, |v| v.size.max(end as i64));
+        state.version = Some(Version { size, ..now });
+    }
+
+    /// The guest emptied the file by opening it, and its kernel knows without a reply.
+    pub(super) fn emptied(&self, now: Version) {
+        self.attributes(Version { size: 0, ..now });
     }
 
     /// The guest looked `name` up in `parent`, and it led here. Returns the names that are
@@ -127,6 +173,7 @@ impl Told {
         // The others only while they matter to `names()`; one that is alone stays, so that
         // `Names` knows it for as long as the guest may have it.
         let mut dropped = Vec::new();
+        state.looked_up = Some(Instant::now());
         state.names.retain(|n| {
             let same = n.parent == parent && n.name.as_c_str() == name;
             let old = n.at.elapsed() > KEEP_OTHER_NAMES;
@@ -152,6 +199,10 @@ impl Told {
         state
             .names
             .retain(|n| n.parent != parent || n.name.as_c_str() != name);
+    }
+
+    pub(super) fn looked_up(&self) -> Option<Instant> {
+        self.0.lock().unwrap().looked_up
     }
 
     /// The names looked up at most `timeout` ago. The guest's kernel looks an older one
@@ -233,42 +284,93 @@ mod tests {
         }
     }
 
+    /// Request for `inode`, which was looked up `at` some time.
+    fn request(pid: u32, inode: u64, at: Option<Instant>) -> Request {
+        Request {
+            pid,
+            inode,
+            looked_up: at,
+            open: true,
+        }
+    }
+
+    /// The folder 2 is where the paths start, 3 to 9 are files in it.
+    fn answer(sent: &SentBack, request: Request, stale: bool, now: Instant) -> Answer {
+        sent.answer_at(request, stale, || vec![request.inode, 2, 1], now)
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
     #[test]
     fn an_open_gets_one_estale_whatever_the_retry_finds() {
         let sent = SentBack::default();
-        let (a, b) = (Told::default(), Told::default());
-        a.attributes(version(1, 0));
-        assert_eq!(sent.open(1, a.changed(version(1, 0))), Serve);
-        assert_eq!(sent.open(1, a.changed(version(2, 0))), SendBack);
+        let start = Instant::now();
+        let before = Some(start - MS);
+        let ask = |inode, at, stale, n| {
+            let request = request(1, inode, at);
+            answer(&sent, request, stale, start + n * MS)
+        };
+        let at = |n| Some(start + n * MS);
+        assert_eq!(ask(3, before, false, 0), Serve);
+        assert_eq!(ask(3, before, true, 0), SendBack);
         // Looked up again, and changed again before the retry.
-        a.attributes(version(2, 0));
-        assert_eq!(sent.open(1, a.changed(version(3, 0))), ServeRetry);
+        assert_eq!(ask(3, at(1), true, 2), ServeRetry);
         // The next open is checked again; its retry comes to another file, changed too.
-        assert_eq!(sent.open(1, a.changed(version(3, 0))), SendBack);
-        b.attributes(version(1, 0));
-        assert_eq!(sent.open(1, b.changed(version(2, 0))), ServeRetry);
+        assert_eq!(ask(3, at(1), true, 3), SendBack);
+        assert_eq!(ask(4, at(4), true, 5), ServeRetry);
         // A retry that finds nothing wrong uses the note up as well.
-        assert_eq!(sent.open(1, true), SendBack);
-        assert_eq!(sent.open(1, false), ServeRetry);
-        assert_eq!(sent.open(1, true), SendBack);
+        assert_eq!(ask(3, at(1), true, 6), SendBack);
+        assert_eq!(ask(3, at(7), false, 8), ServeRetry);
+        assert_eq!(ask(3, at(7), true, 9), SendBack);
+        // The same file without a lookup: it has no name.
+        assert_eq!(ask(3, at(7), true, 10), ServeRetry);
+    }
+
+    #[test]
+    fn another_call_of_the_thread_is_not_the_retry() {
+        let sent = SentBack::default();
+        let start = Instant::now();
+        let before = Some(start - MS);
+        let ask = |inode, at, open, n| {
+            let request = Request {
+                open,
+                ..request(1, inode, at)
+            };
+            answer(&sent, request, true, start + n * MS)
+        };
+        // chmod of one file and of the next: each gets its own ESTALE.
+        assert_eq!(ask(3, before, false, 0), SendBack);
+        assert_eq!(ask(4, before, false, 1), SendBack);
+        assert_eq!(ask(5, before, true, 2), SendBack);
+        // The retry fails in the folder where its path starts, more than once.
+        assert_eq!(ask(2, None, false, 3), ServeRetry);
+        assert_eq!(ask(2, None, false, 4), ServeRetry);
+        // Only an open uses the note up.
+        assert_eq!(ask(5, before, false, 5), ServeRetry);
+        assert_eq!(ask(5, before, true, 6), ServeRetry);
+        assert_eq!(ask(5, before, true, 7), SendBack);
     }
 
     #[test]
     fn each_thread_is_sent_back_for_itself_and_for_a_moment() {
         let sent = SentBack::default();
         let now = Instant::now();
-        assert_eq!(sent.answer(1, true, true, now), SendBack);
-        assert_eq!(sent.answer(2, true, true, now), SendBack);
-        assert_eq!(sent.answer(1, true, true, now), ServeRetry);
+        let ask = |pid, now| answer(&sent, request(pid, 3, None), true, now);
+        assert_eq!(ask(1, now), SendBack);
+        assert_eq!(ask(2, now), SendBack);
+        assert_eq!(ask(1, now), ServeRetry);
         // The second did not come back: its open much later is another one.
-        assert_eq!(sent.answer(2, true, true, now + RETRY_WITHIN), SendBack);
+        assert_eq!(ask(2, now + RETRY_WITHIN), SendBack);
         // Those who never come back do not add up, and nobody waits for them.
         for pid in 10..10 + 2 * MAX_SENT_BACK as u32 {
-            sent.answer(pid, true, true, now + RETRY_WITHIN);
+            ask(pid, now + RETRY_WITHIN);
         }
         assert_eq!(sent.0.lock().unwrap().len(), MAX_SENT_BACK);
-        assert_eq!(sent.answer(5, true, true, now + 3 * RETRY_WITHIN), SendBack);
+        assert_eq!(ask(5, now + 3 * RETRY_WITHIN), SendBack);
         assert_eq!(sent.0.lock().unwrap().len(), 1);
+        // Nobody comes back as thread 0.
+        assert_eq!(ask(0, now), Serve);
+        assert_eq!(ask(0, now), Serve);
     }
 
     #[test]
@@ -279,8 +381,21 @@ mod tests {
         assert!(!t.changed(version(1, 0)));
         assert!(t.changed(version(2, 0)) && t.changed(version(1, 7)));
         // The guest's own write is no surprise to it.
-        t.guest_writes();
-        assert!(!t.changed(version(2, 0)));
+        t.wrote(3, version(3, 8));
+        assert!(!t.changed(version(3, 8)));
+        t.wrote(2, version(3, 9));
+        assert!(!t.changed(version(3, 9)));
+        // What the host does after that is, though, and what it did before.
+        assert!(t.changed(version(5, 10)));
+        t.wrote(4, version(6, 11));
+        assert!(t.changed(version(6, 11)));
+        t.attributes(version(6, 11));
+        t.wrote(6, version(4, 12));
+        assert!(t.changed(version(4, 12)));
+        t.emptied(version(0, 13));
+        assert!(!t.changed(version(0, 13)) && t.changed(version(1, 14)));
+        t.emptied(version(2, 15));
+        assert!(t.changed(version(2, 15)));
     }
 
     #[test]
@@ -313,20 +428,5 @@ mod tests {
         all.forget_inode(9, &s);
         assert_eq!(all.0.lock().unwrap().len(), 1);
         assert_eq!(all.get(109, f), Some(10));
-    }
-
-    #[test]
-    fn only_an_open_uses_the_note_up() {
-        let sent = SentBack::default();
-        assert_eq!(sent.other(1, true), SendBack);
-        // As often as the retry asks, stale or not.
-        assert_eq!(sent.other(1, true), ServeRetry);
-        assert_eq!(sent.other(1, false), ServeRetry);
-        assert_eq!(sent.open(1, true), ServeRetry);
-        assert_eq!(sent.open(1, true), SendBack);
-        assert_eq!(sent.other(1, true), ServeRetry);
-        // Nobody comes back as thread 0.
-        assert_eq!(sent.other(0, true), Serve);
-        assert_eq!(sent.open(0, true), Serve);
     }
 }

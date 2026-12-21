@@ -246,7 +246,10 @@ impl<F: FileSystem + Sync> Server<F> {
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => {
-                let e = self.fs.inode_error(Context::from(in_header), e);
+                let e = {
+                    let ctx = Context::from(in_header);
+                    self.fs.inode_error(ctx, in_header.nodeid.into(), e)
+                };
                 reply_error(e, in_header.unique, w)
             }
         }
@@ -282,7 +285,10 @@ impl<F: FileSystem + Sync> Server<F> {
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => {
-                let e = self.fs.inode_error(Context::from(in_header), e);
+                let e = {
+                    let ctx = Context::from(in_header);
+                    self.fs.inode_error(ctx, in_header.nodeid.into(), e)
+                };
                 reply_error(e, in_header.unique, w)
             }
         }
@@ -298,7 +304,10 @@ impl<F: FileSystem + Sync> Server<F> {
                 reply_ok(None::<u8>, Some(&linkname), in_header.unique, w)
             }
             Err(e) => {
-                let e = self.fs.inode_error(Context::from(in_header), e);
+                let e = {
+                    let ctx = Context::from(in_header);
+                    self.fs.inode_error(ctx, in_header.nodeid.into(), e)
+                };
                 reply_error(e, in_header.unique, w)
             }
         }
@@ -522,7 +531,12 @@ impl<F: FileSystem + Sync> Server<F> {
 
                 reply_ok(Some(out), None, in_header.unique, w)
             }
-            Err(e) => reply_error(e, in_header.unique, w),
+            Err(e) => {
+                let e = self
+                    .fs
+                    .inode_error(Context::from(in_header), oldnodeid.into(), e);
+                reply_error(e, in_header.unique, w)
+            }
         }
     }
 
@@ -667,7 +681,10 @@ impl<F: FileSystem + Sync> Server<F> {
         {
             Ok(st) => reply_ok(Some(Kstatfs::from(st)), None, in_header.unique, w),
             Err(e) => {
-                let e = self.fs.inode_error(Context::from(in_header), e);
+                let e = {
+                    let ctx = Context::from(in_header);
+                    self.fs.inode_error(ctx, in_header.nodeid.into(), e)
+                };
                 reply_error(e, in_header.unique, w)
             }
         }
@@ -754,7 +771,10 @@ impl<F: FileSystem + Sync> Server<F> {
         ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => {
-                let e = self.fs.inode_error(Context::from(in_header), e);
+                let e = {
+                    let ctx = Context::from(in_header);
+                    self.fs.inode_error(ctx, in_header.nodeid.into(), e)
+                };
                 reply_error(e, in_header.unique, w)
             }
         }
@@ -795,7 +815,10 @@ impl<F: FileSystem + Sync> Server<F> {
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => {
-                let e = self.fs.inode_error(Context::from(in_header), e);
+                let e = {
+                    let ctx = Context::from(in_header);
+                    self.fs.inode_error(ctx, in_header.nodeid.into(), e)
+                };
                 reply_error(e, in_header.unique, w)
             }
         }
@@ -826,7 +849,10 @@ impl<F: FileSystem + Sync> Server<F> {
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => {
-                let e = self.fs.inode_error(Context::from(in_header), e);
+                let e = {
+                    let ctx = Context::from(in_header);
+                    self.fs.inode_error(ctx, in_header.nodeid.into(), e)
+                };
                 reply_error(e, in_header.unique, w)
             }
         }
@@ -849,7 +875,10 @@ impl<F: FileSystem + Sync> Server<F> {
         {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => {
-                let e = self.fs.inode_error(Context::from(in_header), e);
+                let e = {
+                    let ctx = Context::from(in_header);
+                    self.fs.inode_error(ctx, in_header.nodeid.into(), e)
+                };
                 reply_error(e, in_header.unique, w)
             }
         }
@@ -1132,7 +1161,10 @@ impl<F: FileSystem + Sync> Server<F> {
         {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => {
-                let e = self.fs.inode_error(Context::from(in_header), e);
+                let e = {
+                    let ctx = Context::from(in_header);
+                    self.fs.inode_error(ctx, in_header.nodeid.into(), e)
+                };
                 reply_error(e, in_header.unique, w)
             }
         }

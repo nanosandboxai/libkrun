@@ -386,7 +386,7 @@ pub trait FileSystem {
 
     /// The error to answer with when a request failed that names an inode and nothing else,
     /// and is not an open.
-    fn inode_error(&self, _ctx: Context, e: io::Error) -> io::Error {
+    fn inode_error(&self, _ctx: Context, _inode: Self::Inode, e: io::Error) -> io::Error {
         e
     }
 
