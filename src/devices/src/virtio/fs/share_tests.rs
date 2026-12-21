@@ -2,6 +2,7 @@
 //! a real folder.
 
 use std::ffi::CString;
+use std::io;
 use std::os::unix::fs::{symlink, FileTypeExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -195,4 +196,121 @@ fn a_name_is_the_bytes_that_were_sent() {
     let n = std::fs::read_dir(&s.dir).unwrap().count();
     assert_eq!(n, if made.0 { 2 } else { 0 });
     assert!(make(c"a\u{fffd}").is_ok());
+}
+
+/// A handle is good for the inode it was opened on, as it was opened, until it is closed,
+/// and no number is used twice.
+#[test]
+fn a_handle_is_good_for_its_own_file_only() {
+    let s = Share::new("handles");
+    std::fs::write(s.dir.join("a"), "aaaa").unwrap();
+    std::fs::write(s.dir.join("b"), "bbbb").unwrap();
+    let (a, b) = (s.lookup("a"), s.lookup("b"));
+    let open = |i, flags| s.fs.open(ctx(), i, false, flags).unwrap().0.unwrap();
+    let is_ebadf = |r: io::Result<()>| r.unwrap_err().raw_os_error() == Some(9);
+    // Everything that goes by a handle.
+    let bad = |inode: Inode, h: Handle| {
+        let st = s.fs.getattr(ctx(), inode, None).unwrap().0;
+        let size = SetattrValid::SIZE;
+        assert!(is_ebadf(
+            s.fs.setattr(ctx(), inode, st, Some(h), size).map(drop)
+        ));
+        assert!(is_ebadf(s.fs.fsync(ctx(), inode, false, h)));
+        assert!(is_ebadf(s.fs.flush(ctx(), inode, h, 0)));
+        assert!(is_ebadf(s.fs.fallocate(ctx(), inode, h, 0, 0, 1)));
+        assert!(is_ebadf(s.fs.lseek(ctx(), inode, h, 0, 0).map(drop)));
+        assert!(is_ebadf(s.fs.readdir(ctx(), inode, h, 100, 0, |_| Ok(0))));
+        assert!(is_ebadf(s.fs.fsyncdir(ctx(), inode, false, h)));
+        assert!(is_ebadf(
+            s.fs.read(ctx(), inode, h, Null, 4, 0, None, 0).map(drop)
+        ));
+        let write =
+            s.fs.write(ctx(), inode, h, Null, 4, 0, None, false, false, 0);
+        assert!(is_ebadf(write.map(drop)));
+        assert!(s
+            .fs
+            .release(ctx(), inode, 0, h, false, false, None)
+            .is_err());
+    };
+    let h = open(a, 2);
+    bad(b, h);
+    bad(a, h + 1000);
+    s.fs.release(ctx(), a, 0, h, false, false, None).unwrap();
+    bad(a, h);
+    assert!(open(a, RDONLY) > h && open(b, RDONLY) > h);
+    // What is only open for reading is not written to. The host's kernel sees to it.
+    let ro = open(a, RDONLY);
+    let write =
+        s.fs.write(ctx(), a, ro, Bytes(b"xxxx"), 4, 0, None, false, false, 0);
+    assert!(write.is_err());
+    let append = 0o2000;
+    let write = s.fs.write(
+        ctx(),
+        a,
+        ro,
+        Bytes(b"xxxx"),
+        4,
+        0,
+        None,
+        false,
+        false,
+        append,
+    );
+    assert!(write.is_err());
+    assert!(s.fs.fallocate(ctx(), a, ro, 0, 0, 100).is_err());
+    let mut st = s.fs.getattr(ctx(), a, None).unwrap().0;
+    st.st_size = 0;
+    assert!(s
+        .fs
+        .setattr(ctx(), a, st, Some(ro), SetattrValid::SIZE)
+        .is_err());
+    assert_eq!(std::fs::read_to_string(s.dir.join("a")).unwrap(), "aaaa");
+}
+
+struct Null;
+struct Bytes(&'static [u8]);
+
+impl io::Read for Null {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        panic!("read for a handle that is not good")
+    }
+}
+
+impl io::Write for Null {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        panic!("write for a handle that is not good")
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ZeroCopyReader for Null {
+    fn read_to(&mut self, _: &File, _: usize, _: u64) -> io::Result<usize> {
+        panic!("read for a handle that is not good")
+    }
+    fn append_to(&mut self, _: &File, _: usize) -> io::Result<usize> {
+        panic!("read for a handle that is not good")
+    }
+}
+
+impl ZeroCopyWriter for Null {
+    fn write_from(&mut self, _: &File, _: usize, _: u64) -> io::Result<usize> {
+        panic!("write for a handle that is not good")
+    }
+}
+
+impl io::Read for Bytes {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        unreachable!()
+    }
+}
+
+impl ZeroCopyReader for Bytes {
+    fn read_to(&mut self, f: &File, n: usize, at: u64) -> io::Result<usize> {
+        std::os::unix::fs::FileExt::write_at(f, &self.0[..n], at)
+    }
+    fn append_to(&mut self, mut f: &File, n: usize) -> io::Result<usize> {
+        io::Write::write(&mut f, &self.0[..n])
+    }
 }
