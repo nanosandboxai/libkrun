@@ -406,6 +406,66 @@ fn a_guest_that_forgets_nothing_runs_out_of_room() {
     assert_eq!(budget.used(), 0);
 }
 
+/// A listing that fills the reply: the guest hears of what fits, and only that is known.
+#[test]
+fn a_listing_leaves_nothing_behind() {
+    let mut s = Share::new("reply");
+    for i in 0..60 {
+        std::fs::write(s.dir.join(format!("f{i}")), "text").unwrap();
+    }
+    let budget = Budget::with_limit(1 << 20);
+    s.fs.budget = budget;
+    s.fs.names = Names::new(budget);
+    let root = fuse::ROOT_ID;
+    let handle = s.fs.opendir(ctx(), root, 0).unwrap().0.unwrap();
+    for error in [false, true] {
+        let (mut told, mut offset) = (Vec::new(), 0);
+        loop {
+            // Seven fit into each reply.
+            let start = told.len();
+            let r =
+                s.fs.readdirplus(ctx(), root, handle, 1 << 16, offset, |d, e| {
+                    if told.len() == start + 7 {
+                        return match error {
+                            true => Err(einval()),
+                            false => Ok(0),
+                        };
+                    }
+                    told.push(e.inode);
+                    offset = d.offset;
+                    Ok(100)
+                });
+            assert!(error || r.is_ok());
+            if told.len() == start {
+                break;
+            }
+        }
+        told.retain(|inode| *inode != 0);
+        assert_eq!(told.len(), 60);
+        s.fs.batch_forget(ctx(), told.iter().map(|i| (*i, 1)).collect());
+        for inode in told {
+            assert!(s.fs.inodes.read().unwrap().get(&inode).is_none());
+        }
+    }
+    s.fs.releasedir(ctx(), root, 0, handle).unwrap();
+    assert_eq!(budget.used(), 0);
+}
+
+/// The name in the share is removed, and the file has another one elsewhere.
+#[test]
+fn a_removed_name_is_no_place_in_the_share() {
+    let s = Share::new("removed");
+    std::fs::write(s.dir.join("f"), "text").unwrap();
+    std::fs::hard_link(s.dir.join("f"), s.other.join("f2")).unwrap();
+    std::fs::write(s.dir.join("x (deleted)"), "text").unwrap();
+    let (f, x) = (s.lookup("f"), s.lookup("x (deleted)"));
+    std::fs::remove_file(s.dir.join("f")).unwrap();
+    for _ in 0..2 {
+        assert!(s.fs.open(ctx(), f, false, RDONLY).is_err());
+    }
+    assert!(s.fs.open(ctx(), x, false, RDONLY).is_ok());
+}
+
 /// At the limit nothing is made that the guest could not be told of, a listing still has
 /// all names, and what the guest knows needs no more room. All is given back at the end.
 #[test]

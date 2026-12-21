@@ -34,7 +34,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::place::{is_below, ANY_AGE, FAR};
+use super::super::place::{is_below, ANY_AGE, STEPS};
 use super::super::stale::{Answer, Kind, Names, Request, SentBack, Size, Told, Version};
 use super::super::window;
 
@@ -904,11 +904,11 @@ impl PassthroughFs {
     /// Whether the file or folder is still in the share. What the host has moved elsewhere
     /// is gone for the guest.
     fn in_share(&self, data: &InodeData) -> bool {
-        self.in_share_within(data, FAR)
+        self.in_share_within(data, &mut STEPS.clone())
     }
 
-    /// `far`: how many folders to go up by name, where the system does not say.
-    fn in_share_within(&self, data: &InodeData, far: usize) -> bool {
+    /// `steps`: how many names to follow in all, where the system does not say.
+    fn in_share_within(&self, data: &InodeData, steps: &mut usize) -> bool {
         if data.inode == fuse::ROOT_ID {
             return true;
         }
@@ -922,15 +922,18 @@ impl PassthroughFs {
             }
         }
         // It has other names, of which the system says one; or the path is too long to say.
-        far > 0
-            && data.told.names(ANY_AGE).iter().any(|(parent, name)| {
-                let parent = self.inodes.read().unwrap().get(parent).cloned();
-                parent.is_some_and(|p| {
-                    entry_path(&p, name)
-                        .is_some_and(|path| numbers(&path).ok() == Some((data.ino, data.dev)))
-                        && self.in_share_within(&p, far - 1)
-                })
+        data.told.names(ANY_AGE).iter().any(|(parent, name)| {
+            let Some(left) = steps.checked_sub(1) else {
+                return false;
+            };
+            *steps = left;
+            let parent = self.inodes.read().unwrap().get(parent).cloned();
+            parent.is_some_and(|p| {
+                entry_path(&p, name)
+                    .is_some_and(|path| numbers(&path).ok() == Some((data.ino, data.dev)))
+                    && self.in_share_within(&p, steps)
             })
+        })
     }
 
     fn is_below_root(&self, path: &[u8]) -> bool {
@@ -1585,7 +1588,7 @@ impl PassthroughFs {
         let unlinked_fd = match self.grab_unlinked_fd(fd, name) {
             Ok(fd) => Some(fd),
             Err(err) => {
-                warn!(
+                debug!(
                     "Couldn't grab a file descriptor for file \"{}\": {err}",
                     name.to_string_lossy()
                 );
@@ -2150,7 +2153,13 @@ impl FileSystem for PassthroughFs {
             // it up if it needs it.
             let entry = self.entry(ctx, inode, &name).unwrap_or_else(|_| no_entry());
 
-            add_entry(dir_entry, entry)
+            let inode = entry.inode;
+            let added = add_entry(dir_entry, entry);
+            // The guest does not get this one, and so will not forget it.
+            if inode != 0 && !matches!(added, Ok(n) if n > 0) {
+                self.forget(ctx, inode, 1);
+            }
+            added
         })
     }
 

@@ -3,8 +3,8 @@
 /// For `Told::names()`: all that are known.
 pub(super) const ANY_AGE: std::time::Duration = std::time::Duration::from_secs(u32::MAX as u64);
 
-/// How many folders to go up by name when a path is too long for the system to say.
-pub(super) const FAR: usize = 100;
+/// How many names to follow in all, where the system does not say where something is.
+pub(super) const STEPS: usize = 256;
 
 /// Whether `path` is `folder` or in it. Both without `.`, `..`, links and a slash at the
 /// end, as the system gives them.

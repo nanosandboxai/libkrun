@@ -230,7 +230,10 @@ impl FsWorker {
             // An entry that is no request stays in the queue. Wait for the next event, or
             // it would be looked at for ever.
             if more && !found {
-                warn!("Fs: queue {queue_index} has an invalid entry");
+                if self.failed < MAX_FAILED_SAID {
+                    self.failed += 1;
+                    warn!("Fs: queue {queue_index} has an invalid entry");
+                }
                 let _ = self.queues[queue_index].enable_notification(&self.mem);
                 break;
             }

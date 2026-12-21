@@ -34,6 +34,8 @@ const MAX_SENT_BACK: usize = 1024;
 ///
 /// The note of a thread that was killed stays until then. If another gets its number and
 /// has just looked the inode up, one check of its open is left out.
+/// Notes also outlive an unmount: no inode gets the number of another, and after a new
+/// mount they run out.
 #[derive(Debug, Default)]
 pub(super) struct SentBack(Mutex<HashMap<u32, Note>>);
 
