@@ -539,7 +539,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
                 reply_ok(Some(out), None, in_header.unique, w)
             }
-            Err(e) => reply_error(inode_error(e), in_header.unique, w),
+            Err(e) => reply_error(e, in_header.unique, w),
         }
     }
 
@@ -965,7 +965,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
                 reply_ok(Some(out), None, in_header.unique, w)
             }
-            Err(e) => reply_error(inode_error(e), in_header.unique, w),
+            Err(e) => reply_error(e, in_header.unique, w),
         }
     }
 
@@ -1484,7 +1484,8 @@ fn reply_ok<T: ByteValued>(
 /// The error of a request that names an inode and nothing else. "No such file" then
 /// means that the host removed the file, or renamed another one over it, since the
 /// guest looked it up. ESTALE says so: the guest's kernel looks the name up again and
-/// repeats the system call, instead of failing until its entry times out.
+/// repeats the system call, instead of failing until its entry times out. Not for an
+/// open, where the file system decides: a program must not get the ESTALE itself.
 fn inode_error(e: io::Error) -> io::Error {
     match e.raw_os_error() {
         Some(bindings::LINUX_ENOENT) => io::Error::from_raw_os_error(bindings::LINUX_ESTALE),

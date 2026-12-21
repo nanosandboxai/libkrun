@@ -27,7 +27,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::stale::{Stale, Version};
+use super::super::stale::{Answer, SentBack, Told, Version};
 
 const CURRENT_DIR_CSTR: &[u8] = b".\0";
 const PARENT_DIR_CSTR: &[u8] = b"..\0";
@@ -51,7 +51,7 @@ struct InodeData {
     dev: u64,
     mnt_id: u64,
     refcount: AtomicU64,
-    stale: Stale,
+    told: Told,
 }
 
 struct HandleData {
@@ -468,6 +468,9 @@ pub struct PassthroughFs {
     // Whether writeback caching is enabled for this directory. This will only be true when
     // `cfg.writeback` is true and `init` was called with `FsOptions::WRITEBACK_CACHE`.
     writeback: AtomicBool,
+
+    /// Who got an ESTALE and is about to come back.
+    sent_back: SentBack,
     announce_submounts: AtomicBool,
     my_uid: Option<libc::uid_t>,
     my_gid: Option<libc::gid_t>,
@@ -538,6 +541,7 @@ impl PassthroughFs {
             proc_self_fd,
 
             writeback: AtomicBool::new(false),
+            sent_back: SentBack::default(),
             announce_submounts: AtomicBool::new(false),
             my_uid,
             my_gid,
@@ -710,7 +714,7 @@ impl PassthroughFs {
 
     fn guest_writes(&self, inode: Inode) {
         if let Some(data) = self.inodes.read().unwrap().get(&inode) {
-            data.stale.guest_writes();
+            data.told.guest_writes();
         }
     }
 
@@ -779,7 +783,7 @@ impl PassthroughFs {
                     dev: st.st_dev,
                     mnt_id,
                     refcount: AtomicU64::new(1),
-                    stale: Stale::default(),
+                    told: Told::default(),
                 }),
             );
 
@@ -787,7 +791,7 @@ impl PassthroughFs {
         };
 
         if let Some(data) = self.inodes.read().unwrap().get(&inode) {
-            data.stale.found_by(parent, name);
+            data.told.found_by(parent, name);
         }
 
         debug!("lookup: {}, inode: {:?}", name.to_str().unwrap(), inode);
@@ -806,7 +810,7 @@ impl PassthroughFs {
     fn renamed(&self, ctx: Context, old: (Inode, &CStr), new: (Inode, &CStr)) -> io::Result<()> {
         let entry = self.find(ctx, new.0, new.1)?;
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.stale.renamed_from(old.0, old.1);
+            data.told.renamed_from(old.0, old.1);
         }
         self.forget(ctx, entry.inode, 1);
         Ok(())
@@ -827,7 +831,7 @@ impl PassthroughFs {
             let Some(data) = self.inodes.read().unwrap().get(&inode).cloned() else {
                 continue;
             };
-            for (parent, name) in data.stale.names(self.cfg.entry_timeout) {
+            for (parent, name) in data.told.names(self.cfg.entry_timeout) {
                 if !self.leads_to(parent, &name, &data) {
                     return true;
                 }
@@ -864,7 +868,7 @@ impl PassthroughFs {
     /// Before an open, which must not truncate the wrong file: is what the guest knows
     /// still so? The descriptor of an inode still opens a file that the host removed or
     /// renamed another one over: the guest would read the old content, and lose what it
-    /// writes. See also `moved()` and `Stale::changed()`; the size does not matter to an
+    /// writes. See also `moved()` and `Told::changed()`; the size does not matter to an
     /// open that truncates, nor to a folder.
     fn check_stale(&self, ctx: Context, inode: Inode, sized: bool) -> io::Result<()> {
         let data = self
@@ -876,10 +880,10 @@ impl PassthroughFs {
             .ok_or_else(ebadf)?;
         let st = stat(&data.file)?;
         let file = st.st_mode & libc::S_IFMT == libc::S_IFREG;
-        let stale = (file && st.st_nlink == 0)
-            || (file && sized && data.stale.changed(version(&st)))
-            || self.moved(inode);
-        if data.stale.send_back(ctx.pid as u32, stale) {
+        // Not `st_nlink == 0` for a file that is gone: some file systems report that for
+        // every file, and `moved()` sees it by its names.
+        let stale = (file && sized && data.told.changed(version(&st))) || self.moved(inode);
+        if self.sent_back.answer(ctx.pid as u32, stale) == Answer::SendBack {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
         Ok(())
@@ -979,7 +983,7 @@ impl PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let st = stat(&data.file)?;
-        data.stale.told(version(&st));
+        data.told.attributes(version(&st));
 
         Ok((st, self.cfg.attr_timeout))
     }
@@ -1119,7 +1123,7 @@ impl FileSystem for PassthroughFs {
                 dev: st.st_dev,
                 mnt_id,
                 refcount: AtomicU64::new(2),
-                stale: Stale::default(),
+                told: Told::default(),
             }),
         );
 
@@ -1168,8 +1172,7 @@ impl FileSystem for PassthroughFs {
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) && self.moved(parent) => {
                 // Not in the folder that the guest knows, which is no longer the one of
                 // that name.
-                let data = self.inodes.read().unwrap().get(&parent).cloned();
-                let back = data.is_some_and(|d| d.stale.send_back(ctx.pid as u32, true));
+                let back = self.sent_back.answer(ctx.pid as u32, true) == Answer::SendBack;
                 return Err(match back {
                     true => io::Error::from_raw_os_error(libc::ESTALE),
                     false => e,
@@ -1178,7 +1181,7 @@ impl FileSystem for PassthroughFs {
             r => r?,
         };
         if let Some(data) = self.inodes.read().unwrap().get(&entry.inode) {
-            data.stale.told(version(&entry.attr));
+            data.told.attributes(version(&entry.attr));
         }
         Ok(entry)
     }
@@ -2104,6 +2107,8 @@ impl FileSystem for PassthroughFs {
         offset: u64,
         length: u64,
     ) -> io::Result<()> {
+        self.guest_writes(inode);
+
         let data = self
             .handles
             .read()
@@ -2170,6 +2175,8 @@ impl FileSystem for PassthroughFs {
         len: u64,
         flags: u64,
     ) -> io::Result<usize> {
+        self.guest_writes(inode_out);
+
         let data_in = self
             .handles
             .read()
@@ -2600,7 +2607,7 @@ mod tests {
             .unwrap()
             .get(&old)
             .unwrap()
-            .stale
+            .told
             .renamed_from(1, c"f");
         assert_eq!(s.read(old).unwrap(), "old");
     }
@@ -2618,12 +2625,12 @@ mod tests {
         std::fs::create_dir(&d).unwrap();
         std::fs::write(d.join("f"), "new").unwrap();
         assert!(is_stale(s.read(f)));
-        let r = s.fs.opendir(ctx(), dir, libc::O_RDONLY as u32);
+        let other = Context { pid: 5, ..ctx() };
+        let r = s.fs.opendir(other, dir, libc::O_RDONLY as u32);
         assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::ESTALE));
         // What is only in the new one: once ESTALE, then the plain answer for a process
         // that works in the old one.
         for want in [libc::ESTALE, libc::ENOENT] {
-            // `opendir` above sent this process back too.
             let pid = Context { pid: 7, ..ctx() };
             let e = s.fs.lookup(pid, dir, c"x").err().unwrap();
             assert_eq!(e.raw_os_error(), Some(want));

@@ -1,15 +1,67 @@
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// What the server knows about the guest's copy of one inode, to tell when an open
-/// must send the guest back to the name (ESTALE). The guest's kernel repeats the open
-/// once, after it has looked the name up again; a second ESTALE would reach the
-/// program. So one is all an open gets.
-#[derive(Debug, Default)]
-pub(super) struct Stale(Mutex<State>);
+/// How long after an ESTALE the guest's kernel can still come back with the retry.
+const RETRY_WITHIN: Duration = Duration::from_secs(1);
 
-const MAX_SENT_BACK: usize = 64;
+const MAX_SENT_BACK: usize = 1024;
+
+/// The guest threads that got an ESTALE for something they knew that was no longer so.
+///
+/// The guest's kernel then looks every name on the way up again and repeats the system
+/// call, once; a second ESTALE would reach the program. The retry may well come to
+/// another inode, and the host may have changed that one too by then, so there is one
+/// note for each thread and not for each inode. The thread's next open uses it up,
+/// whatever it finds.
+#[derive(Debug, Default)]
+pub(super) struct SentBack(Mutex<HashMap<u32, Instant>>);
+
+/// What to do with a request, given what the guest knows.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Answer {
+    /// It is the first try, and all is as the guest knows it.
+    Serve,
+    /// The guest was sent back for this one. It gets what there is, stale or not.
+    ServeRetry,
+    /// ESTALE.
+    SendBack,
+}
+
+impl SentBack {
+    /// How to answer a request by the guest thread `pid` when what the guest knows is
+    /// `stale`. If the guest comes back and it still is, it has no name to look up, or
+    /// means that very file: a mount point, a file it deleted while it was open, a working
+    /// directory the host moved.
+    pub(super) fn answer(&self, pid: u32, stale: bool) -> Answer {
+        self.answer_at(pid, stale, Instant::now())
+    }
+
+    fn answer_at(&self, pid: u32, stale: bool, now: Instant) -> Answer {
+        let mut notes = self.0.lock().unwrap();
+        let recent = |at: &Instant| now.saturating_duration_since(*at) < RETRY_WITHIN;
+        if notes.remove(&pid).is_some_and(|at| recent(&at)) {
+            return Answer::ServeRetry;
+        }
+        if !stale {
+            return Answer::Serve;
+        }
+        // A thread that finds the name gone does not come back.
+        if notes.len() >= MAX_SENT_BACK {
+            notes.retain(|_, at| recent(at));
+        }
+        if notes.len() >= MAX_SENT_BACK {
+            return Answer::Serve;
+        }
+        notes.insert(pid, now);
+        Answer::SendBack
+    }
+}
+
+/// What the guest was told about one inode and may still go by.
+#[derive(Debug, Default)]
+pub(super) struct Told(Mutex<State>);
 
 /// Names kept per file. One with more hard links than that is not checked by all.
 const MAX_NAMES: usize = 8;
@@ -24,13 +76,9 @@ struct Name {
 
 #[derive(Debug, Default)]
 struct State {
-    /// The guest processes (threads) whose last open was answered with ESTALE. Not only
-    /// one: two may open the file at the same time, or one of them by a name that is gone
-    /// while the other's is not.
-    sent_back: Vec<u32>,
-    /// The attributes the guest may still use: those of the last reply, unless the guest
-    /// has written since, which makes its kernel ask again.
-    told: Option<Version>,
+    /// The attributes of the last reply, unless the guest has written since, which makes
+    /// its kernel ask again.
+    version: Option<Version>,
     /// The names the guest's kernel may still follow to this inode without asking.
     names: Vec<Name>,
 }
@@ -43,17 +91,15 @@ pub(super) struct Version {
     pub(super) mtime_nsec: i64,
 }
 
-impl Stale {
+impl Told {
     /// The guest gets these attributes in a reply.
-    pub(super) fn told(&self, version: Version) {
-        let mut state = self.0.lock().unwrap();
-        state.told = Some(version);
-        state.sent_back.clear();
+    pub(super) fn attributes(&self, version: Version) {
+        self.0.lock().unwrap().version = Some(version);
     }
 
     /// The guest changes the file itself.
     pub(super) fn guest_writes(&self) {
-        self.0.lock().unwrap().told = None;
+        self.0.lock().unwrap().version = None;
     }
 
     /// The guest looked `name` up in `parent`, and it led here.
@@ -96,42 +142,18 @@ impl Stale {
     /// its old end, and a program that edits it writes the rest away. Looking the name up
     /// brings the new attributes.
     pub(super) fn changed(&self, now: Version) -> bool {
-        self.0.lock().unwrap().told.is_some_and(|told| told != now)
-    }
-
-    /// Whether to answer a request by the guest process `pid` with ESTALE because what
-    /// the guest knows is `stale`. If the guest comes back to the same inode, it has no
-    /// name to look up, or means that very file: a mount point, a file it deleted while it
-    /// was open, a working directory the host moved. Then it gets what it asks for.
-    pub(super) fn send_back(&self, pid: u32, stale: bool) -> bool {
-        let mut state = self.0.lock().unwrap();
-        if let Some(i) = state.sent_back.iter().position(|p| *p == pid) {
-            state.sent_back.swap_remove(i);
-            return false;
-        }
-        // Some never come back, as when the name is gone. They must not add up.
-        if !stale || state.sent_back.len() == MAX_SENT_BACK {
-            state.sent_back.clear();
-            return false;
-        }
-        state.sent_back.push(pid);
-        true
+        self.0
+            .lock()
+            .unwrap()
+            .version
+            .is_some_and(|told| told != now)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::Answer::*;
     use super::*;
-
-    #[test]
-    fn a_file_that_is_gone_sends_the_guest_back_once() {
-        let s = Stale::default();
-        assert!(!s.send_back(1, s.changed(version(1, 0))));
-        assert!(s.send_back(1, true));
-        assert!(!s.send_back(1, true));
-        assert!(s.send_back(1, true));
-        assert!(!s.send_back(1, s.changed(version(1, 0))));
-    }
 
     fn version(size: i64, mtime_nsec: i64) -> Version {
         Version {
@@ -142,52 +164,58 @@ mod tests {
     }
 
     #[test]
-    fn a_file_the_host_changed_sends_the_guest_back_until_it_is_told() {
-        let s = Stale::default();
-        // Never told anything: nothing to be wrong about.
-        assert!(!s.send_back(1, s.changed(version(1, 0))));
-        s.told(version(1, 0));
-        assert!(!s.send_back(1, s.changed(version(1, 0))));
-        for now in [version(2, 0), version(1, 7)] {
-            s.told(version(1, 0));
-            assert!(s.send_back(1, s.changed(now)));
-            s.told(now);
-            assert!(!s.send_back(1, s.changed(now)));
-        }
-        // Changed all the time, or not looked up again: never twice in a row.
-        s.told(version(1, 0));
-        assert!(s.send_back(1, s.changed(version(2, 0))));
-        assert!(!s.send_back(1, s.changed(version(3, 0))));
-        // The guest's own write is no surprise to it.
-        s.told(version(1, 0));
-        s.guest_writes();
-        assert!(!s.send_back(1, s.changed(version(2, 0))));
+    fn an_open_gets_one_estale_whatever_the_retry_finds() {
+        let sent = SentBack::default();
+        let (a, b) = (Told::default(), Told::default());
+        a.attributes(version(1, 0));
+        assert_eq!(sent.answer(1, a.changed(version(1, 0))), Serve);
+        assert_eq!(sent.answer(1, a.changed(version(2, 0))), SendBack);
+        // Looked up again, and changed again before the retry.
+        a.attributes(version(2, 0));
+        assert_eq!(sent.answer(1, a.changed(version(3, 0))), ServeRetry);
+        // The next open is checked again; its retry comes to another file, changed too.
+        assert_eq!(sent.answer(1, a.changed(version(3, 0))), SendBack);
+        b.attributes(version(1, 0));
+        assert_eq!(sent.answer(1, b.changed(version(2, 0))), ServeRetry);
+        // A retry that finds nothing wrong uses the note up as well.
+        assert_eq!(sent.answer(1, true), SendBack);
+        assert_eq!(sent.answer(1, false), ServeRetry);
+        assert_eq!(sent.answer(1, true), SendBack);
     }
 
     #[test]
-    fn each_process_is_sent_back_for_itself() {
-        let s = Stale::default();
-        s.told(version(1, 0));
-        // The first one's name is gone, so it does not come back.
-        assert!(s.send_back(1, s.changed(version(2, 0))));
-        assert!(s.send_back(2, s.changed(version(2, 0))));
-        assert!(!s.send_back(2, s.changed(version(2, 0))));
-        // Two at once, on a file that is gone: neither gets a second ESTALE.
-        let s = Stale::default();
-        assert!(s.send_back(1, true));
-        assert!(s.send_back(2, true));
-        assert!(!s.send_back(1, true));
-        assert!(!s.send_back(2, true));
-        // And those who never come back are not kept forever.
-        for pid in 0..1000 {
-            s.send_back(pid, true);
+    fn each_thread_is_sent_back_for_itself_and_for_a_moment() {
+        let sent = SentBack::default();
+        let now = Instant::now();
+        assert_eq!(sent.answer_at(1, true, now), SendBack);
+        assert_eq!(sent.answer_at(2, true, now), SendBack);
+        assert_eq!(sent.answer_at(1, true, now), ServeRetry);
+        // The second did not come back: its open much later is another one.
+        assert_eq!(sent.answer_at(2, true, now + RETRY_WITHIN), SendBack);
+        // Those who never come back do not add up, and nobody waits for them.
+        for pid in 10..10 + 2 * MAX_SENT_BACK as u32 {
+            sent.answer_at(pid, true, now + RETRY_WITHIN);
         }
-        assert!(s.0.lock().unwrap().sent_back.len() <= MAX_SENT_BACK);
+        assert_eq!(sent.0.lock().unwrap().len(), MAX_SENT_BACK);
+        assert_eq!(sent.answer_at(5, true, now + 3 * RETRY_WITHIN), SendBack);
+        assert_eq!(sent.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_change_is_one_the_guest_was_not_told() {
+        let t = Told::default();
+        assert!(!t.changed(version(1, 0)));
+        t.attributes(version(1, 0));
+        assert!(!t.changed(version(1, 0)));
+        assert!(t.changed(version(2, 0)) && t.changed(version(1, 7)));
+        // The guest's own write is no surprise to it.
+        t.guest_writes();
+        assert!(!t.changed(version(2, 0)));
     }
 
     #[test]
     fn names_are_kept_while_the_guest_may_use_them() {
-        let s = Stale::default();
+        let s = Told::default();
         let (f, g) = (c"f", c"g");
         s.found_by(1, f);
         s.found_by(1, g);
