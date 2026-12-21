@@ -1554,6 +1554,8 @@ impl FileSystem for PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let append = flags & libc::O_APPEND as u32 != 0 && !delayed_write;
+        // The guest can map such a file shared and writable. What it changed there comes as
+        // a delayed write: it is refused, and msync or fsync says so.
         if data.append_only && !append {
             return Err(io::Error::from_raw_os_error(libc::EPERM));
         }
@@ -1678,6 +1680,7 @@ impl FileSystem for PassthroughFs {
             if res < 0 {
                 return Err(io::Error::last_os_error());
             }
+            inode_data.told.truncated(attr.st_size);
         }
 
         if valid.intersects(SetattrValid::ATIME | SetattrValid::MTIME) {

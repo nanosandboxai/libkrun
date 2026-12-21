@@ -3,6 +3,8 @@ use std::ffi::{CStr, CString};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::clock;
+
 /// How long after an ESTALE the guest's kernel can still come back with the retry. It does
 /// at once, but requests are served one after the other, and an fsync before it can take
 /// a while.
@@ -81,7 +83,7 @@ impl SentBack {
         stale: bool,
         path: impl FnOnce() -> Vec<u64>,
     ) -> Answer {
-        self.answer_at(request, stale, path, Instant::now())
+        self.answer_at(request, stale, path, clock::now())
     }
 
     fn answer_at(
@@ -205,7 +207,7 @@ impl Told {
     /// The guest gets these attributes in a reply to its thread `pid`. `cached` says that
     /// its kernel keeps the content of a file over an open, unless the times change.
     pub(super) fn attributes(&self, version: Version, pid: u32, cached: bool) {
-        self.attributes_at(version, pid, cached, Instant::now());
+        self.attributes_at(version, pid, cached, clock::now());
     }
 
     fn attributes_at(&self, version: Version, pid: u32, cached: bool, now: Instant) {
@@ -234,7 +236,7 @@ impl Told {
 
     /// The thread `pid` sends another request, so it has taken in the replies before.
     pub(super) fn back(&self, pid: u32) {
-        self.0.lock().unwrap().back(pid, Instant::now());
+        self.0.lock().unwrap().back(pid, clock::now());
     }
 
     /// As if the last replies were a second ago.
@@ -256,6 +258,13 @@ impl Told {
         state.version = Some(Version { size, ..now });
     }
 
+    /// The guest set the size, and has it with the reply.
+    pub(super) fn truncated(&self, size: i64) {
+        if let Some(told) = &mut self.0.lock().unwrap().version {
+            told.size = size;
+        }
+    }
+
     /// The guest emptied the file by opening it, and its kernel knows without a reply.
     pub(super) fn emptied(&self, now: Version) {
         let mut state = self.0.lock().unwrap();
@@ -272,7 +281,7 @@ impl Told {
         let mut dropped = Vec::new();
         state.names.retain(|n| {
             let same = n.parent == parent && n.name.as_c_str() == name;
-            let old = n.at.elapsed() > KEEP_OTHER_NAMES;
+            let old = clock::now().saturating_duration_since(n.at) > KEEP_OTHER_NAMES;
             if old && !same {
                 dropped.push((n.parent, n.name.clone()));
             }
@@ -285,7 +294,7 @@ impl Told {
         state.names.push(Name {
             parent,
             name: name.to_owned(),
-            at: Instant::now(),
+            at: clock::now(),
         });
         dropped
     }
@@ -299,7 +308,7 @@ impl Told {
 
     /// A lookup led here.
     pub(super) fn found(&self) {
-        self.0.lock().unwrap().looked_up = Some(Instant::now());
+        self.0.lock().unwrap().looked_up = Some(clock::now());
     }
 
     pub(super) fn looked_up(&self) -> Option<Instant> {
@@ -312,13 +321,16 @@ impl Told {
         let state = self.0.lock().unwrap();
         // The timeout starts when the guest has the reply.
         let timeout = timeout + Duration::from_secs(1);
-        let names = state.names.iter().filter(|n| n.at.elapsed() <= timeout);
+        let names = state
+            .names
+            .iter()
+            .filter(|n| clock::now().saturating_duration_since(n.at) <= timeout);
         names.map(|n| (n.parent, n.name.clone())).collect()
     }
 
     /// What the guest's thread `pid` may go by when it opens the file, which is as `now`.
     pub(super) fn size(&self, now: Version, pid: u32) -> Size {
-        self.size_at(now, pid, Instant::now())
+        self.size_at(now, pid, clock::now())
     }
 
     fn size_at(&self, now: Version, pid: u32, at: Instant) -> Size {
@@ -433,7 +445,7 @@ mod tests {
     #[test]
     fn an_open_gets_one_estale_whatever_the_retry_finds() {
         let sent = SentBack::default();
-        let start = Instant::now();
+        let start = clock::now();
         let before = Some(start - MS);
         let ask = |inode, at, stale, n| {
             let request = request(1, inode, at);
@@ -458,7 +470,7 @@ mod tests {
     #[test]
     fn another_call_of_the_thread_is_not_the_retry() {
         let sent = SentBack::default();
-        let start = Instant::now();
+        let start = clock::now();
         let before = Some(start - MS);
         let ask = |inode, at, kind, n| {
             let request = Request {
@@ -493,7 +505,7 @@ mod tests {
     #[test]
     fn each_thread_is_sent_back_for_itself_and_for_a_moment() {
         let sent = SentBack::default();
-        let now = Instant::now();
+        let now = clock::now();
         let ask = |pid, now| answer(&sent, request(pid, 3, None), true, now);
         assert_eq!(ask(1, now), SendBack);
         assert_eq!(ask(2, now), SendBack);
@@ -543,7 +555,7 @@ mod tests {
     fn a_new_size_counts_once_the_guest_has_it() {
         use Size::{Known, Old, Unsure};
         let t = Told::default();
-        let start = Instant::now();
+        let start = clock::now();
         let at = |ms| start + Duration::from_millis(ms);
         let (old, new) = (version(1, 0), version(2, 0));
         let told = |v, pid, ms| t.attributes_at(v, pid, false, at(ms));
@@ -594,11 +606,13 @@ mod tests {
         t.attributes(version(5, 3), 1, true);
         assert!(news());
         t.emptied(version(0, 4));
+        t.truncated(6);
+        t.attributes(version(6, 5), 1, false);
         assert!(!news());
         t.attributes(version(7, 5), 1, false);
         assert!(news());
         // Many threads do not add up.
-        t.0.lock().unwrap().news.as_mut().unwrap().settled = Instant::now();
+        t.0.lock().unwrap().news.as_mut().unwrap().settled = clock::now();
         for pid in 1..1000 {
             t.attributes(version(7, 5), pid, false);
         }

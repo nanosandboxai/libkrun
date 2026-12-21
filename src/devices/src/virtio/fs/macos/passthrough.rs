@@ -2329,6 +2329,9 @@ impl FileSystem for PassthroughFs {
                     }
                 }
             };
+            if let Some(data) = self.inodes.read().unwrap().get(&inode) {
+                data.told.truncated(attr.st_size);
+            }
         }
 
         if valid.intersects(SetattrValid::ATIME | SetattrValid::MTIME) {
