@@ -692,3 +692,26 @@ fn listings_of_a_deleted_folder_are_apart() {
     s.fs.getattr(ctx(), d, None).unwrap();
     s.fs.releasedir(ctx(), d, 0, first).unwrap();
 }
+
+/// A file that is mounted on its own in the guest, saved in place on the host. The guest's
+/// kernel learns nothing between the ESTALE and the retry, so the file is read past it.
+#[test]
+fn a_file_without_a_name_is_read_to_its_end() {
+    let s = Share::new("mounted");
+    let f = s.dir.join("f");
+    std::fs::write(&f, "old").unwrap();
+    let inode = s.lookup("f");
+    let open = |flags| s.fs.open(ctx(), inode, false, flags);
+    assert!(open(0).unwrap().1.is_empty());
+    std::fs::write(&f, "a longer text").unwrap();
+    for _ in 0..2 {
+        assert_eq!(errno(open(0)), ESTALE);
+        assert!(open(0).unwrap().1.contains(OpenOptions::DIRECT_IO));
+    }
+    // Once it knows, as before.
+    s.fs.getattr(ctx(), inode, None).unwrap();
+    assert!(open(0).unwrap().1.is_empty());
+    // An open that empties the file needs no size.
+    std::fs::write(&f, "again longer than that").unwrap();
+    assert!(open(1 | 0o1000).unwrap().1.is_empty());
+}

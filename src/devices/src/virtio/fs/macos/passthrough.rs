@@ -1181,7 +1181,10 @@ impl PassthroughFs {
     /// Before an open, which must not truncate the wrong file: is what the guest knows
     /// still so? See `moved()` and `Told::changed()`; the size does not matter to an open
     /// that truncates, nor to a folder.
-    fn check_stale(&self, ctx: &Context, inode: Inode, sized: bool) -> io::Result<Answer> {
+    /// Returns with the answer whether the guest's size of the file is wrong, for an open
+    /// that is served all the same: its kernel had no name to look up, and goes by that size
+    /// until its attributes time out.
+    fn check_stale(&self, ctx: &Context, inode: Inode, sized: bool) -> io::Result<(Answer, bool)> {
         let data = self
             .inodes
             .read()
@@ -1189,8 +1192,8 @@ impl PassthroughFs {
             .get(&inode)
             .cloned()
             .ok_or_else(ebadf)?;
-        let mut stale = self.moved(inode);
-        if !stale && sized {
+        let (mut gone, mut changed) = (false, false);
+        if sized {
             let mut st = MaybeUninit::<bindings::stat64>::zeroed();
             // Safe because the kernel only writes to `st`, and we check the return value.
             // Not our `lstat()`: this needs no owner or mode, which that reads from an xattr.
@@ -1200,10 +1203,12 @@ impl PassthroughFs {
             };
             // What is gone is stale.
             let st = unsafe { st.assume_init() };
-            stale = res < 0
-                || (st.st_mode & libc::S_IFMT == libc::S_IFREG && data.told.changed(version(&st)));
+            gone = res < 0;
+            let file = !gone && st.st_mode & libc::S_IFMT == libc::S_IFREG;
+            changed = file && data.told.changed(version(&st));
         }
-        Ok(self.answer(ctx, inode, stale, Kind::Open))
+        let stale = gone || changed || self.moved(inode);
+        Ok((self.answer(ctx, inode, stale, Kind::Open), changed))
     }
 
     fn do_open(
@@ -1215,7 +1220,7 @@ impl PassthroughFs {
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
         let flags = self.parse_open_flags(flags as i32);
 
-        let answer = self.check_stale(ctx, inode, flags & libc::O_TRUNC == 0)?;
+        let (answer, changed) = self.check_stale(ctx, inode, flags & libc::O_TRUNC == 0)?;
         let stale = || io::Error::from_raw_os_error(bindings::LINUX_ESTALE);
         if answer == Answer::SendBack {
             return Err(stale());
@@ -1279,8 +1284,8 @@ impl PassthroughFs {
 
         let mut opts = OpenOptions::empty();
         match self.cfg.cache_policy {
-            // The size and the pages the guest has are those of the other file.
-            _ if replaced => opts |= OpenOptions::DIRECT_IO,
+            // The size and the pages the guest has are those of another file, or old.
+            _ if replaced || changed => opts |= OpenOptions::DIRECT_IO,
             // We only set the direct I/O option on files.
             CachePolicy::Never => opts.set(OpenOptions::DIRECT_IO, flags & libc::O_DIRECTORY == 0),
             CachePolicy::Always => {

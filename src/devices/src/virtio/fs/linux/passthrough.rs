@@ -953,7 +953,10 @@ impl PassthroughFs {
     /// renamed another one over: the guest would read the old content, and lose what it
     /// writes. See also `moved()` and `Told::changed()`; the size does not matter to an
     /// open that truncates, nor to a folder.
-    fn check_stale(&self, ctx: Context, inode: Inode, sized: bool) -> io::Result<()> {
+    /// Returns whether the guest's size of the file is wrong, for an open
+    /// that is served all the same: its kernel had no name to look up, and goes by that size
+    /// until its attributes time out.
+    fn check_stale(&self, ctx: Context, inode: Inode, sized: bool) -> io::Result<bool> {
         let data = self
             .inodes
             .read()
@@ -965,11 +968,12 @@ impl PassthroughFs {
         let file = st.st_mode & libc::S_IFMT == libc::S_IFREG;
         // Not `st_nlink == 0` for a file that is gone: some file systems report that for
         // every file, and `moved()` sees it by its names.
-        let stale = (file && sized && data.told.changed(version(&st))) || self.moved(inode);
+        let changed = file && sized && data.told.changed(version(&st));
+        let stale = changed || self.moved(inode);
         if self.answer(&ctx, inode, stale, Kind::Open) == Answer::SendBack {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn do_open(
@@ -988,7 +992,7 @@ impl PassthroughFs {
             flags &= !(libc::O_NOATIME as u32);
         }
 
-        self.check_stale(ctx, inode, flags as i32 & libc::O_TRUNC == 0)?;
+        let changed = self.check_stale(ctx, inode, flags as i32 & libc::O_TRUNC == 0)?;
 
         let (file, append_only) = {
             let _killpriv_guard = if kill_priv {
@@ -1019,6 +1023,8 @@ impl PassthroughFs {
         match self.cfg.cache_policy {
             // Writeback requests cannot distinguish an append from a positioned write.
             _ if append_only => opts |= OpenOptions::DIRECT_IO,
+            // The size and the pages the guest has are old.
+            _ if changed => opts |= OpenOptions::DIRECT_IO,
             // We only set the direct I/O option on files.
             CachePolicy::Never => opts.set(
                 OpenOptions::DIRECT_IO,
