@@ -33,6 +33,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
+use super::super::place::{is_below, ANY_AGE};
 use super::super::stale::{Answer, Kind, Names, Request, SentBack, Size, Told, Version};
 use super::super::window;
 
@@ -469,6 +470,59 @@ fn host_fstat(fd: RawFd) -> io::Result<bindings::stat64> {
     Ok(unsafe { st.assume_init() })
 }
 
+/// The path of `name` in a folder. As the bytes they are: two names that are not UTF-8 are
+/// not the same.
+fn entry_path(folder: &InodeData, name: &CStr) -> Option<CString> {
+    let mut path = format!("/.vol/{}/{}/", folder.dev, folder.ino).into_bytes();
+    path.extend_from_slice(name.to_bytes());
+    CString::new(path).ok()
+}
+
+/// The inode and device of what is at `path`, not following a link.
+fn numbers(path: &CStr) -> io::Result<(u64, i32)> {
+    let mut st = MaybeUninit::<bindings::stat64>::zeroed();
+    // Safe because the kernel only writes to `st`, and we check the return value.
+    if unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let st = unsafe { st.assume_init() };
+    Ok((st.st_ino, st.st_dev))
+}
+
+/// Where a file or folder is on the host.
+fn full_path(dev: i32, ino: u64) -> Option<Vec<u8>> {
+    let path = CString::new(format!("/.vol/{dev}/{ino}")).ok()?;
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_FULLPATH,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // The length of it all, then where the path is, counted from there, and its length.
+    const REF: usize = 4;
+    let mut buf = [0u8; 12 + libc::PATH_MAX as usize];
+    // Safe because the kernel writes at most the length of `buf`, and we check the value.
+    let res = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&raw mut attrs).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::FSOPT_NOFOLLOW,
+        )
+    };
+    if res < 0 {
+        return None;
+    }
+    let word = |at: usize| u32::from_ne_bytes(buf[at..at + 4].try_into().unwrap()) as usize;
+    let start = REF + word(REF);
+    let path = buf.get(start..start + word(REF + 4))?;
+    Some(CStr::from_bytes_until_nul(path).ok()?.to_bytes().to_vec())
+}
+
 fn version(st: &bindings::stat64) -> Version {
     Version {
         size: st.st_size,
@@ -691,6 +745,8 @@ pub struct PassthroughFs {
     sent_back: SentBack,
     /// Where the names led that the guest looked up.
     names: Names,
+    /// Where the share is now.
+    root: RwLock<Vec<u8>>,
     announce_submounts: AtomicBool,
     cfg: Config,
 }
@@ -725,6 +781,7 @@ impl PassthroughFs {
             writeback: AtomicBool::new(false),
             sent_back: SentBack::default(),
             names: Names::default(),
+            root: RwLock::default(),
             announce_submounts: AtomicBool::new(false),
             cfg,
         })
@@ -742,11 +799,12 @@ impl PassthroughFs {
 
         let cstr =
             CString::new(format!("/.vol/{}/{}", data.dev, data.ino)).map_err(|_| einval())?;
+        let in_share = self.in_share(&data);
         debug!("inode_to_handle: path={}", cstr.to_string_lossy());
 
         if supports_fd {
             let mut unlinked_fd = data.unlinked_fd.load(Ordering::Acquire);
-            if unlinked_fd < 0 && self.gone_while_open(&data, &cstr) {
+            if unlinked_fd < 0 && self.gone_while_open(&data, &cstr, in_share) {
                 unlinked_fd = data.unlinked_fd.load(Ordering::Acquire);
             }
             if unlinked_fd >= 0 {
@@ -754,13 +812,17 @@ impl PassthroughFs {
             }
         }
 
+        if !in_share {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ENOENT)));
+        }
         Ok(InodeHandle::Path(cstr))
     }
 
-    /// Whether the host removed the file while the guest has it open. Then keep a
+    /// Whether the host removed the file, or moved it out of the share, while the guest has
+    /// it open. Then keep a
     /// descriptor of it, as for a file the guest itself removes. The guest's kernel does not
     /// say which open file fstat, fchmod and the like are for, and repeats none of them.
-    fn gone_while_open(&self, data: &InodeData, path: &CStr) -> bool {
+    fn gone_while_open(&self, data: &InodeData, path: &CStr, in_share: bool) -> bool {
         let open: Vec<_> = {
             let mut open = data.open.lock().unwrap();
             open.retain(|h| h.strong_count() > 0);
@@ -769,11 +831,8 @@ impl PassthroughFs {
         if open.is_empty() {
             return false;
         }
-        let mut st = MaybeUninit::<bindings::stat64>::zeroed();
-        // Safe because the kernel only writes to `st`, and we check the return value.
-        if unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) } == 0
-            || io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
-        {
+        let gone = |e: io::Error| e.raw_os_error() == Some(libc::ENOENT);
+        if in_share && !numbers(path).is_err_and(gone) {
             return false;
         }
         // One for reading and writing serves every request.
@@ -813,6 +872,36 @@ impl PassthroughFs {
         self.handles.write().unwrap().insert(handle, data);
     }
 
+    /// Whether the file or folder is still in the share. What the host has moved elsewhere
+    /// is gone for the guest, unless it has it open.
+    fn in_share(&self, data: &InodeData) -> bool {
+        let Some(path) = full_path(data.dev, data.ino) else {
+            // Not known, or gone, which the request finds out.
+            return true;
+        };
+        if is_below(&path, &self.root.read().unwrap()) {
+            return true;
+        }
+        // The share itself may have moved.
+        let root = self.inodes.read().unwrap().get(&fuse::ROOT_ID).cloned();
+        let Some(root) = root.and_then(|r| full_path(r.dev, r.ino)) else {
+            return true;
+        };
+        let below = is_below(&path, &root);
+        *self.root.write().unwrap() = root;
+        // A file with several names has only one of them here.
+        below
+            || data.kind != libc::S_IFDIR
+                && data.told.names(ANY_AGE).iter().any(|(parent, name)| {
+                    let parent = self.inodes.read().unwrap().get(parent).cloned();
+                    parent.is_some_and(|p| {
+                        let path = entry_path(&p, name);
+                        let found = path.and_then(|path| numbers(&path).ok());
+                        found == Some((data.ino, data.dev)) && self.in_share(&p)
+                    })
+                })
+    }
+
     fn name_to_path(&self, parent: Inode, name: &CStr) -> io::Result<CString> {
         // Plain names only.
         let nb = name.to_bytes();
@@ -837,10 +926,10 @@ impl PassthroughFs {
             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOTDIR)));
         }
 
-        // As the bytes they are: two names that are not UTF-8 are not the same.
-        let mut path = format!("/.vol/{}/{}/", data.dev, data.ino).into_bytes();
-        path.extend_from_slice(name.to_bytes());
-        let cstr = CString::new(path).map_err(|_| einval())?;
+        if !self.in_share(&data) {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ENOENT)));
+        }
+        let cstr = entry_path(&data, name).ok_or_else(einval)?;
         debug!("name_to_path: path={}", cstr.to_string_lossy());
         Ok(cstr)
     }
@@ -1172,16 +1261,14 @@ impl PassthroughFs {
     /// Not following a link, and by the same checked path as every other name. A name
     /// that cannot be examined counts as good.
     fn leads_to(&self, parent: Inode, name: &CStr, data: &InodeData) -> bool {
-        let Ok(c_path) = self.name_to_path(parent, name) else {
+        let parent = self.inodes.read().unwrap().get(&parent).cloned();
+        let Some(path) = parent.and_then(|p| entry_path(&p, name)) else {
             return true;
         };
-        let mut st = MaybeUninit::<bindings::stat64>::zeroed();
-        // Safe because the kernel only writes to `st`, and we check the return value.
-        if unsafe { libc::lstat(c_path.as_ptr(), st.as_mut_ptr()) } < 0 {
-            return io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT);
+        match numbers(&path) {
+            Ok(found) => found == (data.ino, data.dev),
+            Err(e) => e.raw_os_error() != Some(libc::ENOENT),
         }
-        let st = unsafe { st.assume_init() };
-        (st.st_ino, st.st_dev) == (data.ino, data.dev)
     }
 
     /// Open the regular file that has the name now by which the guest looked this inode
@@ -1223,9 +1310,12 @@ impl PassthroughFs {
             let mut st = MaybeUninit::<bindings::stat64>::zeroed();
             // Safe because the kernel only writes to `st`, and we check the return value.
             // Not our `lstat()`: this needs no owner or mode, which that reads from an xattr.
-            let res = match self.inode_to_handle(inode, true)? {
-                InodeHandle::Path(path) => unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) },
-                InodeHandle::Fd(fd) => unsafe { libc::fstat(fd, st.as_mut_ptr()) },
+            let res = match self.inode_to_handle(inode, true) {
+                Ok(InodeHandle::Path(path)) => unsafe {
+                    libc::lstat(path.as_ptr(), st.as_mut_ptr())
+                },
+                Ok(InodeHandle::Fd(fd)) => unsafe { libc::fstat(fd, st.as_mut_ptr()) },
+                Err(_) => -1,
             };
             // What is gone is stale.
             let st = unsafe { st.assume_init() };

@@ -27,6 +27,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
+use super::super::place::is_below;
 use super::super::stale::{Answer, Kind, Names, Request, SentBack, Size, Told, Version};
 use super::super::window;
 
@@ -488,6 +489,8 @@ pub struct PassthroughFs {
     sent_back: SentBack,
     /// Where the names led that the guest looked up.
     names: Names,
+    /// Where the share is now.
+    root: RwLock<Vec<u8>>,
     announce_submounts: AtomicBool,
     my_uid: Option<libc::uid_t>,
     my_gid: Option<libc::gid_t>,
@@ -560,6 +563,7 @@ impl PassthroughFs {
             writeback: AtomicBool::new(false),
             sent_back: SentBack::default(),
             names: Names::default(),
+            root: RwLock::default(),
             announce_submounts: AtomicBool::new(false),
             my_uid,
             my_gid,
@@ -568,14 +572,57 @@ impl PassthroughFs {
         })
     }
 
+    /// Whether the file or folder is still in the share. What the host has moved elsewhere
+    /// is gone for the guest, except the descriptors it has.
+    fn in_share(&self, data: &InodeData) -> bool {
+        // Not known counts as good. The path of what is removed is the one it had last.
+        let Some(path) = self.full_path(&data.file) else {
+            return true;
+        };
+        if is_below(&path, &self.root.read().unwrap()) {
+            return true;
+        }
+        // The share itself may have moved.
+        let root = self.inodes.read().unwrap().get(&fuse::ROOT_ID).cloned();
+        let Some(root) = root.and_then(|r| self.full_path(&r.file)) else {
+            return true;
+        };
+        let below = is_below(&path, &root) || root.ends_with(b" (deleted)");
+        *self.root.write().unwrap() = root;
+        below
+    }
+
+    /// Where a file or folder is on the host. It follows a rename, by whatever name the
+    /// descriptor was opened.
+    fn full_path(&self, file: &File) -> Option<Vec<u8>> {
+        let name = CString::new(file.as_raw_fd().to_string()).ok()?;
+        let mut buf = [0u8; libc::PATH_MAX as usize];
+        // Safe because the kernel writes at most the length of `buf`, and we check the value.
+        let len = unsafe {
+            libc::readlinkat(
+                self.proc_self_fd.as_raw_fd(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        // Cut short if it fills the buffer.
+        let len = usize::try_from(len).ok().filter(|len| *len < buf.len())?;
+        Some(buf[..len].to_vec())
+    }
+
+    /// An inode to work in, or on by name.
+    fn shared_inode(&self, inode: Inode) -> io::Result<Arc<InodeData>> {
+        let data = self.inodes.read().unwrap().get(&inode).cloned();
+        let data = data.ok_or_else(ebadf)?;
+        if !self.in_share(&data) {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        Ok(data)
+    }
+
     fn open_inode(&self, inode: Inode, mut flags: i32) -> io::Result<(File, bool)> {
-        let data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&inode)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let data = self.shared_inode(inode)?;
 
         // The guest's kernel handles FIFOs, sockets and devices itself. Opening a FIFO here
         // would hold up the whole share. A symlink fails with ELOOP by itself, which callers
@@ -747,13 +794,7 @@ impl PassthroughFs {
 
     /// Look a name up and count the reference, without the guest being told the attributes.
     fn find(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
-        let p = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&parent)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let p = self.shared_inode(parent)?;
 
         // Safe because this doesn't modify any memory and we check the return value.
         let fd = unsafe {
@@ -1108,13 +1149,7 @@ impl PassthroughFs {
     }
 
     fn do_unlink(&self, parent: Inode, name: &CStr, flags: libc::c_int) -> io::Result<()> {
-        let data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&parent)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let data = self.shared_inode(parent)?;
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::unlinkat(data.file.as_raw_fd(), name.as_ptr(), flags) };
@@ -1360,13 +1395,7 @@ impl FileSystem for PassthroughFs {
         }
 
         let (_uid, _gid) = self.set_creds(ctx.uid, ctx.gid)?;
-        let data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&parent)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let data = self.shared_inode(parent)?;
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::mkdirat(data.file.as_raw_fd(), name.as_ptr(), mode & !umask) };
@@ -1462,13 +1491,7 @@ impl FileSystem for PassthroughFs {
             None
         };
 
-        let data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&parent)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let data = self.shared_inode(parent)?;
 
         let (file, append_only) = open_file(
             data.file.as_raw_fd(),
@@ -1742,20 +1765,8 @@ impl FileSystem for PassthroughFs {
         newname: &CStr,
         flags: u32,
     ) -> io::Result<()> {
-        let old_inode = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&olddir)
-            .cloned()
-            .ok_or_else(ebadf)?;
-        let new_inode = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&newdir)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let old_inode = self.shared_inode(olddir)?;
+        let new_inode = self.shared_inode(newdir)?;
 
         // Safe because this doesn't modify any memory and we check the return value.
         // TODO: Switch to libc::renameat2 once https://github.com/rust-lang/libc/pull/1508 lands
@@ -1805,13 +1816,7 @@ impl FileSystem for PassthroughFs {
         }
 
         let (_uid, _gid) = self.set_creds(ctx.uid, ctx.gid)?;
-        let data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&parent)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let data = self.shared_inode(parent)?;
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe {
@@ -1837,20 +1842,8 @@ impl FileSystem for PassthroughFs {
         newparent: Inode,
         newname: &CStr,
     ) -> io::Result<Entry> {
-        let data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&inode)
-            .cloned()
-            .ok_or_else(ebadf)?;
-        let new_inode = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&newparent)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let data = self.shared_inode(inode)?;
+        let new_inode = self.shared_inode(newparent)?;
 
         let procname = CString::new(format!("{}", data.file.as_raw_fd()))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -1886,13 +1879,7 @@ impl FileSystem for PassthroughFs {
         }
 
         let (_uid, _gid) = self.set_creds(ctx.uid, ctx.gid)?;
-        let data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&parent)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let data = self.shared_inode(parent)?;
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res =

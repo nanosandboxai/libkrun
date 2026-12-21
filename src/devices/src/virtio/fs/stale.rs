@@ -60,7 +60,8 @@ pub(super) enum Kind {
     Open,
     /// A name that is not in the folder `inode`.
     Lookup,
-    /// Anything else for an inode.
+    /// Anything else for an inode. On Linux its descriptor always works.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Other,
 }
 

@@ -198,6 +198,87 @@ fn a_name_is_the_bytes_that_were_sent() {
     assert!(make(c"a\u{fffd}").is_ok());
 }
 
+/// The host moves a file or a folder out of the share, and later the share itself.
+#[test]
+fn what_is_moved_out_of_the_share_is_gone() {
+    let s = Share::new("moved-out");
+    let root = fuse::ROOT_ID;
+    std::fs::create_dir(s.dir.join("d")).unwrap();
+    for name in ["f", "d/g", "open", "two"] {
+        std::fs::write(s.dir.join(name), "text").unwrap();
+    }
+    std::fs::hard_link(s.dir.join("two"), s.other.join("two")).unwrap();
+    let (f, d, open, two) = (
+        s.lookup("f"),
+        s.lookup("d"),
+        s.lookup("open"),
+        s.lookup("two"),
+    );
+    let g = s.fs.lookup(ctx(), d, c"g").unwrap().inode;
+    let handle = s.fs.open(ctx(), open, false, 2).unwrap().0.unwrap();
+    for name in ["f", "d", "open"] {
+        std::fs::rename(s.dir.join(name), s.other.join(format!("{name}-moved"))).unwrap();
+    }
+    std::fs::write(s.other.join("d-moved/new"), "new").unwrap();
+
+    // More than once: the first try may only send the guest back.
+    let ext = Extensions::default;
+    for pid in [1, 1, 1, 2, 2] {
+        let ctx = Context { pid, ..ctx() };
+        for inode in [f, g] {
+            assert!(s.fs.open(ctx, inode, false, RDONLY).is_err());
+            assert!(s.fs.open(ctx, inode, false, WRONLY | 0o1000).is_err());
+            assert!(s.fs.link(ctx, inode, root, c"back").is_err());
+        }
+        assert!(s.fs.opendir(ctx, d, 0).is_err());
+        assert!(s.fs.lookup(ctx, d, c"new").is_err());
+        assert!(s.fs.mkdir(ctx, d, c"made", 0o755, 0, ext()).is_err());
+        assert!(s
+            .fs
+            .create(ctx, d, c"made", 0o644, false, 1, 0, ext())
+            .is_err());
+        assert!(s.fs.symlink(ctx, c"x", d, c"made", ext()).is_err());
+        assert!(s.fs.unlink(ctx, d, c"new").is_err());
+        assert!(s.fs.rename(ctx, d, c"new", root, c"back", 0).is_err());
+    }
+    let count = |p| std::fs::read_dir(p).unwrap().count();
+    assert_eq!(
+        (count(s.other.join("d-moved")), count(s.dir.clone())),
+        (2, 1)
+    );
+    // A program that has the file open goes on with it.
+    s.fs.getattr(ctx(), open, None).unwrap();
+    let r = Bytes(b"more");
+    let n =
+        s.fs.write(ctx(), open, handle, r, 4, 0, None, false, false, 0);
+    assert_eq!(n.unwrap(), 4);
+    // A file with another name elsewhere is still here by this one.
+    assert!(s.fs.open(ctx(), two, false, RDONLY).is_ok());
+    std::fs::remove_file(s.dir.join("two")).unwrap();
+
+    // The share moves as a whole.
+    std::fs::write(s.dir.join("h"), "text").unwrap();
+    let h = s.lookup("h");
+    std::fs::rename(&s.dir, s.top.join("elsewhere")).unwrap();
+    assert!(s.fs.open(ctx(), h, false, RDONLY).is_ok());
+    s.lookup("h");
+}
+
+/// The guest may know a file for as long as it likes: no new one has its inode.
+#[test]
+fn a_new_file_is_not_an_old_inode() {
+    let s = Share::new("numbers");
+    std::fs::write(s.dir.join("old"), "").unwrap();
+    let old = s.lookup("old");
+    std::fs::remove_file(s.dir.join("old")).unwrap();
+    for i in 0..300 {
+        let name = format!("n{i}");
+        std::fs::write(s.dir.join(&name), "").unwrap();
+        assert_ne!(s.lookup(&name), old);
+        std::fs::remove_file(s.dir.join(&name)).unwrap();
+    }
+}
+
 /// A handle is good for the inode it was opened on, as it was opened, until it is closed,
 /// and no number is used twice.
 #[test]
