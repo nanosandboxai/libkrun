@@ -34,7 +34,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::place::{is_below, ANY_AGE};
+use super::super::place::{is_below, ANY_AGE, FAR};
 use super::super::stale::{Answer, Kind, Names, Request, SentBack, Size, Told, Version};
 use super::super::window;
 
@@ -506,7 +506,7 @@ fn full_path(dev: i32, ino: u64) -> Option<Vec<u8>> {
     };
     // The length of it all, then where the path is, counted from there, and its length.
     const REF: usize = 4;
-    let mut buf = [0u8; 12 + libc::PATH_MAX as usize];
+    let mut buf = vec![0u8; 12 + libc::PATH_MAX as usize];
     // Safe because the kernel writes at most the length of `buf`, and we check the value.
     let res = unsafe {
         libc::getattrlist(
@@ -878,33 +878,49 @@ impl PassthroughFs {
     }
 
     /// Whether the file or folder is still in the share. What the host has moved elsewhere
-    /// is gone for the guest, unless it has it open.
+    /// is gone for the guest.
     fn in_share(&self, data: &InodeData) -> bool {
-        let Some(path) = full_path(data.dev, data.ino) else {
-            // Not known, or gone, which the request finds out.
+        self.in_share_within(data, FAR)
+    }
+
+    /// `far`: how many folders to go up by name, where the system does not say.
+    fn in_share_within(&self, data: &InodeData, far: usize) -> bool {
+        if data.inode == fuse::ROOT_ID {
             return true;
-        };
-        if is_below(&path, &self.root.read().unwrap()) {
+        }
+        if let Some(path) = full_path(data.dev, data.ino) {
+            if self.is_below_root(&path) {
+                return true;
+            }
+            // A folder has one place only.
+            if data.kind == libc::S_IFDIR {
+                return false;
+            }
+        }
+        // It has other names, of which the system says one; or the path is too long to say.
+        far > 0
+            && data.told.names(ANY_AGE).iter().any(|(parent, name)| {
+                let parent = self.inodes.read().unwrap().get(parent).cloned();
+                parent.is_some_and(|p| {
+                    entry_path(&p, name)
+                        .is_some_and(|path| numbers(&path).ok() == Some((data.ino, data.dev)))
+                        && self.in_share_within(&p, far - 1)
+                })
+            })
+    }
+
+    fn is_below_root(&self, path: &[u8]) -> bool {
+        if is_below(path, &self.root.read().unwrap()) {
             return true;
         }
         // The share itself may have moved.
         let root = self.inodes.read().unwrap().get(&fuse::ROOT_ID).cloned();
-        let Some(root) = root.and_then(|r| full_path(r.dev, r.ino)) else {
-            return true;
+        let Some(root) = root.and_then(|root| full_path(root.dev, root.ino)) else {
+            return false;
         };
-        let below = is_below(&path, &root);
+        let below = is_below(path, &root);
         *self.root.write().unwrap() = root;
-        // A file with several names has only one of them here.
         below
-            || data.kind != libc::S_IFDIR
-                && data.told.names(ANY_AGE).iter().any(|(parent, name)| {
-                    let parent = self.inodes.read().unwrap().get(parent).cloned();
-                    parent.is_some_and(|p| {
-                        let path = entry_path(&p, name);
-                        let found = path.and_then(|path| numbers(&path).ok());
-                        found == Some((data.ino, data.dev)) && self.in_share(&p)
-                    })
-                })
     }
 
     fn name_to_path(&self, parent: Inode, name: &CStr) -> io::Result<CString> {
@@ -1199,6 +1215,10 @@ impl PassthroughFs {
         inode: Inode,
         count: u64,
     ) {
+        // The share is there as long as the server.
+        if inode == fuse::ROOT_ID {
+            return;
+        }
         let data = inodes.get(&inode).cloned();
         forget_one(inodes, inode, count);
         if let Some(data) = data.filter(|_| inodes.get(&inode).is_none()) {

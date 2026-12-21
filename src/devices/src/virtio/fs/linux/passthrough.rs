@@ -28,7 +28,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::place::is_below;
+use super::super::place::{is_below, ANY_AGE, FAR};
 use super::super::stale::{Answer, Kind, Names, Request, SentBack, Size, Told, Version};
 use super::super::window;
 
@@ -57,6 +57,8 @@ struct InodeData {
     mnt_id: u64,
     refcount: AtomicU64,
     told: Told,
+    /// How many handles the guest has open.
+    open: AtomicU64,
     _room: Charge,
 }
 
@@ -593,21 +595,46 @@ impl PassthroughFs {
     }
 
     /// Whether the file or folder is still in the share. What the host has moved elsewhere
-    /// is gone for the guest, except the descriptors it has.
+    /// is gone for the guest. The path of what is removed is the one it had last.
     fn in_share(&self, data: &InodeData) -> bool {
-        // Not known counts as good. The path of what is removed is the one it had last.
-        let Some(path) = self.full_path(&data.file) else {
+        self.in_share_within(data, FAR)
+    }
+
+    /// `far`: how many folders to go up by name, where the system does not say.
+    fn in_share_within(&self, data: &InodeData, far: usize) -> bool {
+        if data.inode == fuse::ROOT_ID {
             return true;
-        };
-        if is_below(&path, &self.root.read().unwrap()) {
+        }
+        if let Some(path) = self.full_path(&data.file) {
+            if self.is_below_root(&path) {
+                return true;
+            }
+            // A folder has one place only.
+            if data.kind == libc::S_IFDIR {
+                return false;
+            }
+        }
+        // It has other names, of which the system says one; or the path is too long to say.
+        far > 0
+            && data.told.names(ANY_AGE).iter().any(|(parent, name)| {
+                let parent = self.inodes.read().unwrap().get(parent).cloned();
+                parent.is_some_and(|p| {
+                    self.leads_to_same(&p, name, data) == Some(true)
+                        && self.in_share_within(&p, far - 1)
+                })
+            })
+    }
+
+    fn is_below_root(&self, path: &[u8]) -> bool {
+        if is_below(path, &self.root.read().unwrap()) {
             return true;
         }
         // The share itself may have moved.
         let root = self.inodes.read().unwrap().get(&fuse::ROOT_ID).cloned();
-        let Some(root) = root.and_then(|r| self.full_path(&r.file)) else {
-            return true;
+        let Some(root) = root.and_then(|root| self.full_path(&root.file)) else {
+            return false;
         };
-        let below = is_below(&path, &root) || root.ends_with(b" (deleted)");
+        let below = is_below(path, &root);
         *self.root.write().unwrap() = root;
         below
     }
@@ -616,7 +643,7 @@ impl PassthroughFs {
     /// descriptor was opened.
     fn full_path(&self, file: &File) -> Option<Vec<u8>> {
         let name = CString::new(file.as_raw_fd().to_string()).ok()?;
-        let mut buf = [0u8; libc::PATH_MAX as usize];
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
         // Safe because the kernel writes at most the length of `buf`, and we check the value.
         let len = unsafe {
             libc::readlinkat(
@@ -628,7 +655,19 @@ impl PassthroughFs {
         };
         // Cut short if it fills the buffer.
         let len = usize::try_from(len).ok().filter(|len| *len < buf.len())?;
-        Some(buf[..len].to_vec())
+        buf.truncate(len);
+        Some(buf)
+    }
+
+    /// An inode for a request that may come from a program that has it open: the guest's
+    /// kernel does not say so. Such a program goes on wherever the file is.
+    fn inode_or_open(&self, inode: Inode) -> io::Result<Arc<InodeData>> {
+        let data = self.inodes.read().unwrap().get(&inode).cloned();
+        let data = data.ok_or_else(ebadf)?;
+        if data.open.load(Ordering::Relaxed) == 0 && !self.in_share(&data) {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        Ok(data)
     }
 
     /// An inode to work in, or on by name.
@@ -642,7 +681,7 @@ impl PassthroughFs {
     }
 
     fn open_inode(&self, inode: Inode, mut flags: i32) -> io::Result<(File, bool)> {
-        let data = self.shared_inode(inode)?;
+        let data = self.inode_or_open(inode)?;
 
         // The guest's kernel handles FIFOs, sockets and devices itself. Opening a FIFO here
         // would hold up the whole share. A symlink fails with ELOOP by itself, which callers
@@ -878,6 +917,7 @@ impl PassthroughFs {
                     mnt_id,
                     refcount: AtomicU64::new(1),
                     told: Told::default(),
+                    open: AtomicU64::new(0),
                     _room: room,
                 }),
             );
@@ -942,6 +982,10 @@ impl PassthroughFs {
         inode: Inode,
         count: u64,
     ) {
+        // The share is there as long as the server.
+        if inode == fuse::ROOT_ID {
+            return;
+        }
         let data = inodes.get(&inode).cloned();
         forget_one(inodes, inode, count);
         if let Some(data) = data.filter(|_| inodes.get(&inode).is_none()) {
@@ -1011,9 +1055,12 @@ impl PassthroughFs {
 
     /// Not following a link. A name that cannot be examined counts as good.
     fn leads_to(&self, parent: Inode, name: &CStr, data: &InodeData) -> bool {
-        let Some(parent) = self.inodes.read().unwrap().get(&parent).cloned() else {
-            return true;
-        };
+        let parent = self.inodes.read().unwrap().get(&parent).cloned();
+        parent.is_none_or(|p| self.leads_to_same(&p, name, data).unwrap_or(true))
+    }
+
+    /// Whether the name is there and is that file. `None`: that cannot be said.
+    fn leads_to_same(&self, parent: &InodeData, name: &CStr, data: &InodeData) -> Option<bool> {
         let mut st = MaybeUninit::<libc::stat64>::zeroed();
         // Safe because the kernel only writes to `st`, and we check the return value.
         let res = unsafe {
@@ -1025,12 +1072,12 @@ impl PassthroughFs {
             )
         };
         if res < 0 {
-            return io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT);
+            let gone = io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+            return gone.then_some(false);
         }
         let st = unsafe { st.assume_init() };
-        stat(&data.file).map_or(true, |now| {
-            (now.st_ino, now.st_dev) == (st.st_ino, st.st_dev)
-        })
+        let now = stat(&data.file).ok()?;
+        Some((now.st_ino, now.st_dev) == (st.st_ino, st.st_dev))
     }
 
     /// Before an open, which must not truncate the wrong file: is what the guest knows
@@ -1114,7 +1161,7 @@ impl PassthroughFs {
             _room: room,
         };
 
-        self.handles.write().unwrap().insert(handle, Arc::new(data));
+        self.insert_handle(handle, data);
 
         let mut opts = OpenOptions::empty();
         match self.cfg.cache_policy {
@@ -1140,6 +1187,13 @@ impl PassthroughFs {
         Ok((Some(handle), opts))
     }
 
+    fn insert_handle(&self, handle: Handle, data: HandleData) {
+        if let Some(inode) = self.inodes.read().unwrap().get(&data.inode) {
+            inode.open.fetch_add(1, Ordering::Relaxed);
+        }
+        self.handles.write().unwrap().insert(handle, Arc::new(data));
+    }
+
     fn do_release(&self, inode: Inode, handle: Handle) -> io::Result<()> {
         let mut handles = self.handles.write().unwrap();
 
@@ -1158,6 +1212,9 @@ impl PassthroughFs {
                 // We don't need to close the file here because that will happen automatically when
                 // the last `Arc` is dropped.
                 e.remove();
+                if let Some(inode) = self.inodes.read().unwrap().get(&inode) {
+                    inode.open.fetch_sub(1, Ordering::Relaxed);
+                }
                 return Ok(());
             }
         }
@@ -1166,13 +1223,7 @@ impl PassthroughFs {
     }
 
     fn do_getattr(&self, ctx: Context, inode: Inode) -> io::Result<(libc::stat64, Duration)> {
-        let data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&inode)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let data = self.inode_or_open(inode)?;
 
         let st = stat(&data.file)?;
         data.told.back(ctx.pid as u32);
@@ -1268,6 +1319,17 @@ impl FileSystem for PassthroughFs {
     type Inode = Inode;
     type Handle = Handle;
 
+    /// "No such file" means that the host moved the file out of the share since the guest
+    /// looked it up. ESTALE says so: the guest's kernel looks the name up again and repeats
+    /// the system call, instead of failing until its entry times out.
+    fn inode_error(&self, ctx: Context, inode: Inode, e: io::Error) -> io::Error {
+        let gone = e.raw_os_error() == Some(libc::ENOENT);
+        match gone && self.answer(&ctx, inode, true, Kind::Other) == Answer::SendBack {
+            true => io::Error::from_raw_os_error(libc::ESTALE),
+            false => e,
+        }
+    }
+
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
         let root = CString::new(self.cfg.root_dir.as_str()).expect("CString::new failed");
 
@@ -1314,6 +1376,7 @@ impl FileSystem for PassthroughFs {
                 mnt_id,
                 refcount: AtomicU64::new(2),
                 told: Told::default(),
+                open: AtomicU64::new(0),
                 _room: room,
             }),
         );
@@ -1547,7 +1610,7 @@ impl FileSystem for PassthroughFs {
             _room: room,
         };
 
-        self.handles.write().unwrap().insert(handle, Arc::new(data));
+        self.insert_handle(handle, data);
 
         let mut opts = OpenOptions::empty();
         match self.cfg.cache_policy {
@@ -1657,13 +1720,7 @@ impl FileSystem for PassthroughFs {
         handle: Option<Handle>,
         valid: SetattrValid,
     ) -> io::Result<(libc::stat64, Duration)> {
-        let inode_data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&inode)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let inode_data = self.inode_or_open(inode)?;
 
         enum Data {
             Handle(RawFd),
@@ -1929,13 +1986,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn readlink(&self, _ctx: Context, inode: Inode) -> io::Result<Vec<u8>> {
-        let data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&inode)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let data = self.inode_or_open(inode)?;
 
         let mut buf = vec![0; libc::PATH_MAX as usize];
 
@@ -2031,13 +2082,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn access(&self, ctx: Context, inode: Inode, mask: u32) -> io::Result<()> {
-        let data = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&inode)
-            .cloned()
-            .ok_or_else(ebadf)?;
+        let data = self.inode_or_open(inode)?;
 
         let st = stat(&data.file)?;
         let mode = mask as i32 & (libc::R_OK | libc::W_OK | libc::X_OK);

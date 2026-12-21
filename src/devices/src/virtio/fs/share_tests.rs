@@ -235,6 +235,7 @@ fn what_is_moved_out_of_the_share_is_gone() {
         s.lookup("two"),
     );
     let g = s.fs.lookup(ctx(), d, c"g").unwrap().inode;
+    let st = s.fs.getattr(ctx(), f, None).unwrap().0;
     let handle = s.fs.open(ctx(), open, false, 2).unwrap().0.unwrap();
     for name in ["f", "d", "open"] {
         std::fs::rename(s.dir.join(name), s.other.join(format!("{name}-moved"))).unwrap();
@@ -252,6 +253,9 @@ fn what_is_moved_out_of_the_share_is_gone() {
         }
         assert!(s.fs.opendir(ctx, d, 0).is_err());
         assert!(s.fs.lookup(ctx, d, c"new").is_err());
+        assert!(s.fs.getattr(ctx, f, None).is_err());
+        assert!(s.fs.access(ctx, f, 4).is_err());
+        assert!(s.fs.setattr(ctx, f, st, None, SetattrValid::MODE).is_err());
         assert!(s.fs.mkdir(ctx, d, c"made", 0o755, 0, ext()).is_err());
         assert!(s
             .fs
@@ -282,6 +286,77 @@ fn what_is_moved_out_of_the_share_is_gone() {
     std::fs::rename(&s.dir, s.top.join("elsewhere")).unwrap();
     assert!(s.fs.open(ctx(), h, false, RDONLY).is_ok());
     s.lookup("h");
+}
+
+/// Two projects share a file by hard links. One is moved away, and the other goes on,
+/// whichever name the guest used first.
+#[test]
+fn a_file_with_another_name_in_the_share_stays() {
+    for first in ["one", "two"] {
+        let s = Share::new(&format!("linked-{first}"));
+        for name in ["one", "two"] {
+            std::fs::create_dir(s.dir.join(name)).unwrap();
+        }
+        std::fs::write(s.dir.join("one/f"), "text").unwrap();
+        std::fs::hard_link(s.dir.join("one/f"), s.dir.join("two/f")).unwrap();
+        let lookup = |dir| s.fs.lookup(ctx(), s.lookup(dir), c"f").unwrap().inode;
+        let inode = lookup(first);
+        assert_eq!((lookup("one"), lookup("two")), (inode, inode));
+        std::fs::rename(s.dir.join("one"), s.other.join("one")).unwrap();
+        assert_eq!(lookup("two"), inode);
+        for pid in [1, 2] {
+            let ctx = Context { pid, ..ctx() };
+            assert!(s.fs.getattr(ctx, inode, None).is_ok(), "{first}");
+            let opened = s.fs.open(ctx, inode, false, RDONLY);
+            // The old name may have to be looked up first.
+            let opened = opened.or_else(|_| s.fs.open(ctx, inode, false, RDONLY));
+            let handle = opened.map_err(|e| e.to_string()).unwrap().0.unwrap();
+            s.fs.release(ctx, inode, 0, handle, false, false, None)
+                .unwrap();
+        }
+        std::fs::rename(s.dir.join("two"), s.other.join("two")).unwrap();
+        for _ in 0..2 {
+            assert!(s.fs.getattr(ctx(), inode, None).is_err());
+        }
+    }
+}
+
+/// The guest cannot forget the share itself.
+#[test]
+fn the_share_is_known_as_long_as_the_server() {
+    let s = Share::new("root");
+    std::fs::write(s.dir.join("f"), "text").unwrap();
+    let f = s.lookup("f");
+    s.fs.forget(ctx(), fuse::ROOT_ID, u64::MAX);
+    s.fs.batch_forget(ctx(), vec![(fuse::ROOT_ID, 9)]);
+    assert_eq!(s.lookup("f"), f);
+    std::fs::rename(s.dir.join("f"), s.other.join("f-moved")).unwrap();
+    for _ in 0..2 {
+        assert!(s.fs.open(ctx(), f, false, RDONLY).is_err());
+    }
+}
+
+/// Linux does not say a path that is longer than its limit; macOS makes none.
+#[test]
+fn a_file_far_down_is_in_the_share() {
+    let s = Share::new("deep");
+    let name = CString::new("folder-".repeat(30)).unwrap();
+    let depth = if cfg!(target_os = "macos") { 3 } else { 24 };
+    let mut parent = fuse::ROOT_ID;
+    for _ in 0..depth {
+        let ext = Extensions::default();
+        let made = s.fs.mkdir(ctx(), parent, &name, 0o755, 0, ext);
+        parent = made.map(|e| e.inode).map_err(|e| e.to_string()).unwrap();
+    }
+    let ext = Extensions::default();
+    let made = s.fs.create(ctx(), parent, c"f", 0o644, false, 1, 0, ext);
+    let inode = made.map(|m| m.0.inode).map_err(|e| e.to_string()).unwrap();
+    assert!(s.fs.open(ctx(), inode, false, RDONLY).is_ok());
+    let top = s.dir.join(name.to_str().unwrap());
+    std::fs::rename(top, s.other.join("deep-moved")).unwrap();
+    for _ in 0..2 {
+        assert!(s.fs.lookup(ctx(), parent, c"f").is_err());
+    }
 }
 
 /// The guest may know a file for as long as it likes: no new one has its inode.
