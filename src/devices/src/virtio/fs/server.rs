@@ -814,6 +814,9 @@ impl<F: FileSystem + Sync> Server<F> {
 
                 reply_ok(Some(out), None, in_header.unique, w)
             }
+            // The guest's kernel asks for these itself, before a chown or truncate, and
+            // drops the error: the ESTALE is for the request that comes after it.
+            Err(e) if name.starts_with(b"security.") => reply_error(e, in_header.unique, w),
             Err(e) => {
                 let e = {
                     let ctx = Context::from(in_header);
