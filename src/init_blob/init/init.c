@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,6 +35,7 @@
 
 #if __linux__
 #include <linux/reboot.h>
+#include <sys/signalfd.h>
 #include <linux/vm_sockets.h>
 #include <sys/reboot.h>
 #endif
@@ -1789,6 +1791,66 @@ static void monitor_reaped(pid_t pid)
 }
 
 /*
+ * PID 1's reaper while the relay runs: waits for `child` (the workload) and
+ * returns its status, but stops the VM as soon as the relay is ending.
+ *
+ * A dying relay can take seconds to be reapable: its exit releases ~120
+ * eBPF links, and each trampoline detach waits for an RCU grace period, so
+ * waitpid() alone would let the workload run on meanwhile (and the socket's
+ * own close at exit comes after the links). The relay therefore shuts its
+ * end of the control socket down on every exit path, and that is the
+ * signal: init polls the socket together with a signalfd for SIGCHLD
+ * (blocked in PID 1 from here on; every child is already forked). A relay
+ * killed outright is still seen by the reaper once it is reapable.
+ */
+static int monitor_wait_workload(pid_t child)
+{
+    sigset_t chld;
+    int sfd;
+
+    sigemptyset(&chld);
+    sigaddset(&chld, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &chld, NULL);
+    sfd = signalfd(-1, &chld, SFD_CLOEXEC | SFD_NONBLOCK);
+    if (sfd < 0) {
+        printf("nanosandbox: signalfd: %s\n", strerror(errno));
+        monitor_stop_vm("cannot be watched");
+    }
+
+    for (;;) {
+        struct pollfd pfd[2] = {
+            { .fd = monitor_ctl, .events = POLLIN },
+            { .fd = sfd, .events = POLLIN },
+        };
+        struct signalfd_siginfo si;
+        pid_t reaped;
+        int st;
+
+        while ((reaped = waitpid(-1, &st, WNOHANG)) > 0) {
+            if (reaped == child) {
+                close(sfd);
+                return st;
+            }
+            monitor_reaped(reaped);
+        }
+        if (poll(pfd, 2, -1) < 0) {
+            continue;
+        }
+        if (pfd[0].revents) {
+            unsigned char c;
+            ssize_t n = recv(monitor_ctl, &c, 1, MSG_DONTWAIT);
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+                monitor_stop_vm("exited while the VM runs");
+            }
+            /* A stray byte: the relay sends nothing more after ready. */
+        }
+        while (read(sfd, &si, sizeof(si)) == sizeof(si)) {
+            /* Drained; the reaper above runs next. */
+        }
+    }
+}
+
+/*
  * The workload ended: every other process is killed (nothing acts after the
  * drain), then the relay is asked to send every record still in its ring
  * and a last heartbeat, and to acknowledge. Returns only when it did; any
@@ -2420,18 +2482,18 @@ int main(int argc, char **argv)
     } else { // parent
         // Wait until the workload's entrypoint has exited, ignoring any other
         // children.
-        pid_t reaped;
-        while ((reaped = waitpid(-1, &status, 0)) != child) {
-            // Not the first child, ignore it (nanosandbox: unless it is the
-            // kernel-sensor relay, whose end stops the VM).
 #if __linux__
-            monitor_reaped(reaped);
+        // nanosandbox: with the kernel-sensor relay running, its end stops
+        // the VM (monitor_wait_workload); without it, as before.
+        if (monitor_pid > 0) {
+            status = monitor_wait_workload(child);
+            // The relay sends what the workload did last first.
+            monitor_drain();
+        } else
 #endif
+        while (waitpid(-1, &status, 0) != child) {
+            // Not the first child, ignore it.
         };
-#if __linux__
-        // nanosandbox: the relay sends what the workload did last first.
-        monitor_drain();
-#endif
 
         // The workload's entrypoint has exited, record its exit code and exit
         // ourselves.
