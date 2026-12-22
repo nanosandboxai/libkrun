@@ -1605,40 +1605,128 @@ static void scrub_workload_env(void)
     unsetenv("NANOSB_ENV_FILE");
 }
 
-/* ── Next-mode: activity-monitoring audit relay ─────────────────────────── */
+/* ── Next-mode: activity-monitoring kernel-sensor relay ────────────────── */
+
+/*
+ * Exit code init reports when it stops the VM because the kernel-sensor
+ * relay is not running: it never became ready, it exited while the VM ran,
+ * or it did not drain its records at the end. The nanosandbox host
+ * (`runtime::MONITOR_STOP_EXIT`) reads it as a monitoring failure, never as
+ * the workload's own status. Keep both sides in sync.
+ */
+#define MONITOR_STOP_EXIT 122
+
+/* How long init waits for the relay's ready byte (the host's own deadline
+ * for the relay's hello and first heartbeat is 30 s from the VM's start). */
+#define MONITOR_READY_MS 30000
+
+/* How long init waits, at the end, for the relay to drain its records. */
+#define MONITOR_DRAIN_MS 5000
+
+/* The relay's bytes on the control socket, and init's request. */
+#define MONITOR_READY_BYTE '1'
+#define MONITOR_END_BYTE 'E'
+#define MONITOR_DRAINED_BYTE 'D'
+
+/* The running relay (0: monitoring is off) and init's end of its control
+ * socket. */
+static pid_t monitor_pid = 0;
+static int monitor_ctl = -1;
+
+static long monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/*
+ * Read one byte from `fd` within `timeout_ms`. Returns the byte, -1 on
+ * EOF/error (the relay closed its end: it exited), -2 on timeout.
+ */
+static int read_byte_within(int fd, int timeout_ms)
+{
+    long deadline = monotonic_ms() + timeout_ms;
+    for (;;) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        long left = deadline - monotonic_ms();
+        int r;
+        unsigned char c;
+        ssize_t n;
+
+        if (left < 0) {
+            left = 0;
+        }
+        r = poll(&pfd, 1, (int)left);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r < 0) {
+            return -1;
+        }
+        if (r == 0) {
+            return -2;
+        }
+        n = read(fd, &c, 1);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return n == 1 ? (int)c : -1;
+    }
+}
+
+/*
+ * Stop the VM because monitoring is not running: no workload process may
+ * go on unrecorded. Kills every process, reports MONITOR_STOP_EXIT and
+ * powers off. Never returns.
+ */
+static void monitor_stop_vm(const char *why)
+{
+    printf("nanosandbox: kernel-sensor relay %s: stopping the VM\n", why);
+    fflush(stdout);
+    kill(-1, SIGKILL);
+    set_exit_code(MONITOR_STOP_EXIT);
+    sync();
+    reboot(LINUX_REBOOT_CMD_RESTART);
+    _exit(MONITOR_STOP_EXIT);
+}
 
 /*
  * Parse KRUN_MONITOR ("<path>[:<port>]", default port 1025) and start the
- * guest audit relay (`<path> monitor <port> <ready-fd>`, nanosandbox
- * activity-monitoring design §6.7) as root, before the exec agent and the
- * workload exist. The relay dials the host on vsock <port>; the host accepts
- * exactly one relay connection per boot. It then registers as the audit
- * daemon, loads and locks the rules, and writes one byte to <ready-fd>.
+ * guest kernel-sensor relay (`<path> monitor <port> <ctl-fd>`, nanosandbox
+ * eBPF kernel-sensor design §4.4) as root, before the exec agent and the
+ * workload exist. <ctl-fd> is the relay's end of a unix socket pair. The
+ * relay dials the host on vsock <port> (the host accepts exactly one relay
+ * connection per boot), loads and attaches the sensor and writes one byte
+ * on <ctl-fd>.
  *
- * Init waits for that byte (at most 10 s) so no workload process runs before
- * the host has the relay's stream and audit is locked: nothing in the guest
- * can be first on the port. Init never respawns the relay: its death is
- * reported by the host as sensor.dead. Returns 0 on success/no-op, -1 on
- * spawn failure (non-fatal: the host reports the missing sensor).
+ * KRUN_MONITOR set means the sensor is on, and init fails closed:
+ * - no workload process runs before that byte: if the relay exits first,
+ *   or the byte does not come within MONITOR_READY_MS, init stops the VM;
+ * - the relay is PID 1's child: if it exits while the VM runs, init stops
+ *   the VM at once (main's reaper loop, monitor_reaped());
+ * - at the workload's end, init asks the relay to drain (monitor_drain())
+ *   before it powers off.
+ * The VM's exit code is then MONITOR_STOP_EXIT. Init never respawns the
+ * relay. Without KRUN_MONITOR nothing changes.
  */
-static int spawn_monitor_relay(void)
+static void spawn_monitor_relay(void)
 {
     const char *spec = getenv("KRUN_MONITOR");
     char path[PATH_MAX];
     const char *port = "1025";
     char *colon;
     char fdarg[16];
-    int pipefd[2];
+    int sv[2];
     pid_t pid;
     int devnull;
+    int ready;
 
     if (!spec || *spec == '\0') {
-        return 0;
+        return;
     }
     if (strlen(spec) >= sizeof(path)) {
-        printf("Warning: KRUN_MONITOR too long (ignored)\n");
-        unsetenv("KRUN_MONITOR");
-        return -1;
+        monitor_stop_vm("not started (KRUN_MONITOR too long)");
     }
     strncpy(path, spec, sizeof(path) - 1);
     path[sizeof(path) - 1] = '\0';
@@ -1650,20 +1738,21 @@ static int spawn_monitor_relay(void)
         port = colon + 1;
     }
 
-    if (pipe(pipefd) < 0) {
-        printf("Warning: audit relay pipe failed: %s\n", strerror(errno));
-        return -1;
+    /* Close-on-exec: neither the exec agent nor the workload inherits it. */
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {
+        printf("nanosandbox: relay socketpair: %s\n", strerror(errno));
+        monitor_stop_vm("not started");
     }
 
     pid = fork();
     if (pid < 0) {
-        printf("Warning: audit relay fork failed: %s\n", strerror(errno));
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return -1;
+        printf("nanosandbox: relay fork: %s\n", strerror(errno));
+        monitor_stop_vm("not started");
     }
     if (pid == 0) {
-        close(pipefd[0]);
+        close(sv[0]);
+        /* The relay keeps its end across exec. */
+        fcntl(sv[1], F_SETFD, 0);
         setsid();
         devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
@@ -1674,21 +1763,69 @@ static int spawn_monitor_relay(void)
                 close(devnull);
             }
         }
-        snprintf(fdarg, sizeof(fdarg), "%d", pipefd[1]);
+        snprintf(fdarg, sizeof(fdarg), "%d", sv[1]);
         execl(path, path, "monitor", port, fdarg, (char *)NULL);
         _exit(127);
     }
 
-    close(pipefd[1]);
-    {
-        struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN };
-        char c;
-        if (poll(&pfd, 1, 10000) <= 0 || read(pipefd[0], &c, 1) != 1) {
-            printf("Warning: audit relay not ready (continuing)\n");
-        }
+    close(sv[1]);
+    monitor_pid = pid;
+    monitor_ctl = sv[0];
+    ready = read_byte_within(monitor_ctl, MONITOR_READY_MS);
+    if (ready == -2) {
+        monitor_stop_vm("not ready within 30 s");
     }
-    close(pipefd[0]);
-    return 0;
+    if (ready != MONITOR_READY_BYTE) {
+        monitor_stop_vm("exited before it was ready");
+    }
+}
+
+/* Main's reaper saw `pid` exit: the relay's end stops the VM. */
+static void monitor_reaped(pid_t pid)
+{
+    if (monitor_pid > 0 && pid == monitor_pid) {
+        monitor_stop_vm("exited while the VM runs");
+    }
+}
+
+/*
+ * The workload ended: every other process is killed (nothing acts after the
+ * drain), then the relay is asked to send every record still in its ring
+ * and a last heartbeat, and to acknowledge. Returns only when it did; any
+ * other outcome stops the VM as a monitoring failure.
+ */
+static void monitor_drain(void)
+{
+    DIR *proc;
+    struct dirent *ent;
+    unsigned char end = MONITOR_END_BYTE;
+    int ack;
+
+    if (monitor_pid <= 0) {
+        return;
+    }
+    proc = opendir("/proc");
+    if (proc) {
+        while ((ent = readdir(proc)) != NULL) {
+            char *tail;
+            long p = strtol(ent->d_name, &tail, 10);
+            if (*tail != '\0' || p <= 1 || p == monitor_pid) {
+                continue;
+            }
+            kill((pid_t)p, SIGKILL);
+        }
+        closedir(proc);
+    }
+    if (send(monitor_ctl, &end, 1, MSG_NOSIGNAL) != 1) {
+        monitor_stop_vm("gone at the workload's end");
+    }
+    ack = read_byte_within(monitor_ctl, MONITOR_DRAIN_MS);
+    if (ack == -2) {
+        monitor_stop_vm("did not drain within 5 s of the workload's end");
+    }
+    if (ack != MONITOR_DRAINED_BYTE) {
+        monitor_stop_vm("did not drain at the workload's end");
+    }
 }
 
 /* ── Next-mode: background workload exec agent ─────────────────────────── */
@@ -2071,10 +2208,9 @@ int main(int argc, char **argv)
             if (mount_extra_virtiofs() < 0) {
                 printf("Warning: extra virtiofs mounts failed (continuing)\n");
             }
-            /* Before the env file: the relay never inherits workload secrets. */
-            if (spawn_monitor_relay() < 0) {
-                printf("Warning: audit relay launch failed (continuing)\n");
-            }
+            /* Before the env file: the relay never inherits workload
+             * secrets. Fails closed (stops the VM) when it cannot run. */
+            spawn_monitor_relay();
             if (load_env_file() < 0) {
                 printf("Warning: env file load failed (continuing)\n");
             }
@@ -2232,6 +2368,13 @@ int main(int argc, char **argv)
     }
 #endif
 
+#if __linux__
+    /* With the relay running, PID 1 stays init: it supervises the relay. */
+    if (init_pid1 && monitor_pid > 0) {
+        printf("nanosandbox: KRUN_INIT_PID1 ignored while the kernel-sensor relay runs\n");
+        init_pid1 = false;
+    }
+#endif
     if (init_pid1) {
         goto exec_init;
     }
@@ -2277,9 +2420,18 @@ int main(int argc, char **argv)
     } else { // parent
         // Wait until the workload's entrypoint has exited, ignoring any other
         // children.
-        while (waitpid(-1, &status, 0) != child) {
-            // Not the first child, ignore it.
+        pid_t reaped;
+        while ((reaped = waitpid(-1, &status, 0)) != child) {
+            // Not the first child, ignore it (nanosandbox: unless it is the
+            // kernel-sensor relay, whose end stops the VM).
+#if __linux__
+            monitor_reaped(reaped);
+#endif
         };
+#if __linux__
+        // nanosandbox: the relay sends what the workload did last first.
+        monitor_drain();
+#endif
 
         // The workload's entrypoint has exited, record its exit code and exit
         // ourselves.
