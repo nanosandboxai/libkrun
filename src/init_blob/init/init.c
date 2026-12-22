@@ -1622,8 +1622,12 @@ static void scrub_workload_env(void)
  * for the relay's hello and first heartbeat is 30 s from the VM's start). */
 #define MONITOR_READY_MS 30000
 
-/* How long init waits, at the end, for the relay to drain its records. */
+/* How long init waits, at the end, for the relay to drain its records (the
+ * relay waits at most 2 s of it for the host's Ack of its final heartbeat). */
 #define MONITOR_DRAIN_MS 5000
+
+/* How long init waits, at the end, for every other process to be gone. */
+#define MONITOR_REAP_MS 3000
 
 /* The relay's bytes on the control socket, and init's request. */
 #define MONITOR_READY_BYTE '1'
@@ -1634,6 +1638,10 @@ static void scrub_workload_env(void)
  * socket. */
 static pid_t monitor_pid = 0;
 static int monitor_ctl = -1;
+/* `/proc` as init mounted it, opened before anything can move it: in disk
+ * mode `exec-agent boot` moves that mount into the image's root, and init's
+ * own `/proc` is then an empty directory. */
+static int monitor_proc = -1;
 
 static long monotonic_ms(void)
 {
@@ -1730,6 +1738,11 @@ static void spawn_monitor_relay(void)
     if (strlen(spec) >= sizeof(path)) {
         monitor_stop_vm("not started (KRUN_MONITOR too long)");
     }
+    monitor_proc = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (monitor_proc < 0) {
+        printf("nanosandbox: open /proc: %s\n", strerror(errno));
+        monitor_stop_vm("not started");
+    }
     strncpy(path, spec, sizeof(path) - 1);
     path[sizeof(path) - 1] = '\0';
     unsetenv("KRUN_MONITOR");
@@ -1796,12 +1809,13 @@ static void monitor_reaped(pid_t pid)
  *
  * A dying relay can take seconds to be reapable: its exit releases ~120
  * eBPF links, and each trampoline detach waits for an RCU grace period, so
- * waitpid() alone would let the workload run on meanwhile (and the socket's
- * own close at exit comes after the links). The relay therefore shuts its
- * end of the control socket down on every exit path, and that is the
- * signal: init polls the socket together with a signalfd for SIGCHLD
- * (blocked in PID 1 from here on; every child is already forked). A relay
- * killed outright is still seen by the reaper once it is reapable.
+ * waitpid() alone would let the workload run on meanwhile. The end of the
+ * control socket is the signal instead: the relay keeps it as its highest
+ * fd, and an exiting task releases its files last-closed first, so the
+ * socket ends first on every death, an uncatchable SIGKILL included (the
+ * relay also shuts it down itself on every exit path it can catch). Init
+ * polls the socket together with a signalfd for SIGCHLD (blocked in PID 1
+ * from here on; every child is already forked).
  */
 static int monitor_wait_workload(pid_t child)
 {
@@ -1851,41 +1865,159 @@ static int monitor_wait_workload(pid_t child)
 }
 
 /*
- * The workload ended: every other process is killed (nothing acts after the
- * drain), then the relay is asked to send every record still in its ring
- * and a last heartbeat, and to acknowledge. Returns only when it did; any
- * other outcome stops the VM as a monitoring failure.
+ * Just before the workload starts: the relay must still run (it may have
+ * died after its ready byte, while init set up the env file, the exec agent
+ * and the network).
  */
-static void monitor_drain(void)
+static void monitor_check_alive(void)
 {
-    DIR *proc;
-    struct dirent *ent;
-    unsigned char end = MONITOR_END_BYTE;
-    int ack;
+    struct pollfd pfd = { .fd = monitor_ctl, .events = POLLIN };
+    int st;
 
     if (monitor_pid <= 0) {
         return;
     }
-    proc = opendir("/proc");
-    if (proc) {
-        while ((ent = readdir(proc)) != NULL) {
-            char *tail;
-            long p = strtol(ent->d_name, &tail, 10);
-            if (*tail != '\0' || p <= 1 || p == monitor_pid) {
-                continue;
-            }
+    if (waitpid(monitor_pid, &st, WNOHANG) == monitor_pid) {
+        monitor_stop_vm("exited before the workload started");
+    }
+    if (poll(&pfd, 1, 0) > 0) {
+        unsigned char c;
+        ssize_t n = recv(monitor_ctl, &c, 1, MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+            monitor_stop_vm("exited before the workload started");
+        }
+    }
+}
+
+/*
+ * One pass over `/proc` (init's own mount, `monitor_proc`): SIGKILL every
+ * process but init, the relay and kernel threads. Returns how many
+ * processes are not gone yet (killed now, or zombies still to be reaped).
+ */
+static int monitor_kill_pass(void)
+{
+    int dfd = dup(monitor_proc);
+    DIR *dir;
+    struct dirent *ent;
+    int left = 0;
+
+    if (dfd < 0) {
+        return -1;
+    }
+    dir = fdopendir(dfd);
+    if (!dir) {
+        close(dfd);
+        return -1;
+    }
+    rewinddir(dir);
+    while ((ent = readdir(dir)) != NULL) {
+        char *tail;
+        char path[32];
+        char stat[512];
+        long p = strtol(ent->d_name, &tail, 10);
+        int fd;
+        ssize_t n;
+        char *close_paren;
+        char state;
+        long ppid;
+
+        if (*tail != '\0' || p <= 2 || p == monitor_pid) {
+            continue;
+        }
+        snprintf(path, sizeof(path), "%ld/stat", p);
+        fd = openat(monitor_proc, path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            continue; /* gone meanwhile */
+        }
+        n = read(fd, stat, sizeof(stat) - 1);
+        close(fd);
+        if (n <= 0) {
+            continue;
+        }
+        stat[n] = '\0';
+        /* "pid (comm) S ppid ...": comm may hold spaces and parentheses. */
+        close_paren = strrchr(stat, ')');
+        if (!close_paren || sscanf(close_paren + 1, " %c %ld", &state, &ppid) != 2) {
+            continue;
+        }
+        if (ppid == 2) {
+            continue; /* a kernel thread */
+        }
+        left++;
+        if (state != 'Z' && state != 'X') {
             kill((pid_t)p, SIGKILL);
         }
-        closedir(proc);
     }
-    if (send(monitor_ctl, &end, 1, MSG_NOSIGNAL) != 1) {
+    closedir(dir);
+    return left;
+}
+
+/*
+ * The workload ended. First every other process is killed and reaped, so
+ * nothing runs during or after the drain (orphans are PID 1's, and a
+ * process inside a syscall finishes it before it dies: its records reach
+ * the ring before the drain starts). Then init sends 'E' and a nonce; the
+ * relay sends every record still in its ring and a final heartbeat, waits
+ * for the host's Ack of it, and answers 'D' and the same nonce. Returns
+ * only when it did; any other outcome stops the VM as a monitoring failure.
+ */
+static void monitor_drain(void)
+{
+    unsigned char req[2];
+    unsigned char junk[16];
+    long deadline;
+    int d, n2;
+
+    if (monitor_pid <= 0) {
+        return;
+    }
+    deadline = monotonic_ms() + MONITOR_REAP_MS;
+    for (;;) {
+        int left = monitor_kill_pass();
+        pid_t r;
+        int st;
+
+        if (left < 0) {
+            monitor_stop_vm("could not end the workload's processes (no /proc)");
+        }
+        while ((r = waitpid(-1, &st, WNOHANG)) > 0) {
+            if (r == monitor_pid) {
+                monitor_stop_vm("exited at the workload's end");
+            }
+        }
+        if (left == 0) {
+            break;
+        }
+        if (monotonic_ms() > deadline) {
+            monitor_stop_vm("ran on: the workload's processes did not end within 3 s");
+        }
+        usleep(2000);
+    }
+
+    /* Nothing is left that could have written to the socket; drop any
+     * bytes already waiting (no stale answer can pass for this one). */
+    for (;;) {
+        ssize_t n = recv(monitor_ctl, junk, sizeof(junk), MSG_DONTWAIT);
+        if (n > 0) {
+            continue;
+        }
+        if (n == 0) {
+            monitor_stop_vm("gone at the workload's end");
+        }
+        break;
+    }
+
+    req[0] = MONITOR_END_BYTE;
+    req[1] = (unsigned char)((monotonic_ms() * 2654435761UL) >> 13);
+    if (send(monitor_ctl, req, 2, MSG_NOSIGNAL) != 2) {
         monitor_stop_vm("gone at the workload's end");
     }
-    ack = read_byte_within(monitor_ctl, MONITOR_DRAIN_MS);
-    if (ack == -2) {
+    d = read_byte_within(monitor_ctl, MONITOR_DRAIN_MS);
+    if (d == -2) {
         monitor_stop_vm("did not drain within 5 s of the workload's end");
     }
-    if (ack != MONITOR_DRAINED_BYTE) {
+    n2 = read_byte_within(monitor_ctl, 1000);
+    if (d != MONITOR_DRAINED_BYTE || n2 != req[1]) {
         monitor_stop_vm("did not drain at the workload's end");
     }
 }
@@ -2440,6 +2572,11 @@ int main(int argc, char **argv)
     if (init_pid1) {
         goto exec_init;
     }
+
+#if __linux__
+    // nanosandbox: the relay must still run when the workload starts.
+    monitor_check_alive();
+#endif
 
     // We need to fork ourselves, because pid 1 cannot doesn't receive SIGINT
     // signal
