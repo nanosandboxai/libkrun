@@ -1633,6 +1633,19 @@ static void scrub_workload_env(void)
 #define MONITOR_READY_BYTE '1'
 #define MONITOR_END_BYTE 'E'
 #define MONITOR_DRAINED_BYTE 'D'
+/* The relay's liveness tick (every 100 ms) and its graceful-stop request. */
+#define MONITOR_TICK_BYTE 'T'
+#define MONITOR_STOP_BYTE 'S'
+
+/* Without any byte from the relay over this many checks, at least 100 ms
+ * apart (about 500 ms), the relay is frozen, starved or stuck: init stops
+ * the VM. Counted per check, not by elapsed time, so a paused and resumed
+ * VM (whose clock jumps) is not taken for a stalled relay. */
+#define MONITOR_TICK_CHECKS 5
+
+/* A graceful stop (the relay's 'S'): the workload gets SIGTERM, then
+ * SIGKILL after this long; init's own drain follows as at any end. */
+#define MONITOR_STOP_GRACE_MS 3000
 
 /* The running relay (0: monitoring is off) and init's end of its control
  * socket. */
@@ -1831,6 +1844,10 @@ static int monitor_wait_workload(pid_t child)
         monitor_stop_vm("cannot be watched");
     }
 
+    long last_check = monotonic_ms();
+    int idle = 0;     /* checks without a byte from the relay */
+    long kill_at = 0; /* a graceful stop's SIGKILL time (0: none) */
+
     for (;;) {
         struct pollfd pfd[2] = {
             { .fd = monitor_ctl, .events = POLLIN },
@@ -1839,6 +1856,7 @@ static int monitor_wait_workload(pid_t child)
         struct signalfd_siginfo si;
         pid_t reaped;
         int st;
+        long now;
 
         while ((reaped = waitpid(-1, &st, WNOHANG)) > 0) {
             if (reaped == child) {
@@ -1847,16 +1865,36 @@ static int monitor_wait_workload(pid_t child)
             }
             monitor_reaped(reaped);
         }
-        if (poll(pfd, 2, -1) < 0) {
+        if (poll(pfd, 2, 100) < 0 && errno != EINTR) {
             continue;
         }
+        now = monotonic_ms();
         if (pfd[0].revents) {
-            unsigned char c;
-            ssize_t n = recv(monitor_ctl, &c, 1, MSG_DONTWAIT);
+            unsigned char b[64];
+            ssize_t n = recv(monitor_ctl, b, sizeof(b), MSG_DONTWAIT);
             if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
                 monitor_stop_vm("exited while the VM runs");
             }
-            /* A stray byte: the relay sends nothing more after ready. */
+            for (ssize_t i = 0; i < n; i++) {
+                idle = 0;
+                last_check = now;
+                if (b[i] == MONITOR_STOP_BYTE && kill_at == 0) {
+                    /* The host stops the sandbox gracefully. */
+                    printf("nanosandbox: graceful stop: ending the workload\n");
+                    kill(child, SIGTERM);
+                    kill_at = now + MONITOR_STOP_GRACE_MS;
+                }
+            }
+        }
+        if (now - last_check >= 100) {
+            last_check = now;
+            if (++idle >= MONITOR_TICK_CHECKS) {
+                monitor_stop_vm("stalled (no tick for about 500 ms)");
+            }
+        }
+        if (kill_at != 0 && now >= kill_at) {
+            kill(child, SIGKILL);
+            kill_at = -1;
         }
         while (read(sfd, &si, sizeof(si)) == sizeof(si)) {
             /* Drained; the reaper above runs next. */
@@ -1894,6 +1932,9 @@ static void monitor_check_alive(void)
  * process but init, the relay and kernel threads. Returns how many
  * processes are not gone yet (killed now, or zombies still to be reaped).
  */
+static pid_t monitor_last_left = 0;
+static char monitor_last_state = '?';
+
 static int monitor_kill_pass(void)
 {
     int dfd = dup(monitor_proc);
@@ -1944,6 +1985,8 @@ static int monitor_kill_pass(void)
             continue; /* a kernel thread */
         }
         left++;
+        monitor_last_left = (pid_t)p;
+        monitor_last_state = state;
         if (state != 'Z' && state != 'X') {
             kill((pid_t)p, SIGKILL);
         }
@@ -1989,6 +2032,8 @@ static void monitor_drain(void)
             break;
         }
         if (monotonic_ms() > deadline) {
+            printf("nanosandbox: pid %d (state %c) did not end within 3 s\n",
+                   (int)monitor_last_left, monitor_last_state);
             monitor_stop_vm("ran on: the workload's processes did not end within 3 s");
         }
         usleep(2000);
@@ -2012,7 +2057,14 @@ static void monitor_drain(void)
     if (send(monitor_ctl, req, 2, MSG_NOSIGNAL) != 2) {
         monitor_stop_vm("gone at the workload's end");
     }
-    d = read_byte_within(monitor_ctl, MONITOR_DRAIN_MS);
+    {
+        long until = monotonic_ms() + MONITOR_DRAIN_MS;
+        do {
+            long left = until - monotonic_ms();
+            d = read_byte_within(monitor_ctl, left > 0 ? (int)left : 0);
+            /* Ticks and a late stop request go on meanwhile. */
+        } while (d == MONITOR_TICK_BYTE || d == MONITOR_STOP_BYTE);
+    }
     if (d == -2) {
         monitor_stop_vm("did not drain within 5 s of the workload's end");
     }
@@ -2557,6 +2609,15 @@ int main(int argc, char **argv)
 
 #ifdef __TIMESYNC__
     if (fork() == 0) {
+#if __linux__
+        /* nanosandbox: no copy of the relay's control socket or /proc fd. */
+        if (monitor_ctl >= 0) {
+            close(monitor_ctl);
+        }
+        if (monitor_proc >= 0) {
+            close(monitor_proc);
+        }
+#endif
         clock_worker();
         _exit(1);
     }
