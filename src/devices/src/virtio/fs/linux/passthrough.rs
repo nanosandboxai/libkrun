@@ -301,6 +301,108 @@ fn statx(f: &File) -> io::Result<(libc::stat64, u64)> {
     }
 }
 
+/// Ownership kept for the guest by a file server that cannot change the owner of a host file
+/// (no `CAP_CHOWN`, the server runs as an unprivileged host user): the guest's owner, group and
+/// mode of a regular file or folder, as `uid:gid:mode` (decimal, decimal, octal; `x` = not kept),
+/// in the same extended attribute and format the macOS server uses, and that the runtime writes
+/// for the files of an image. Not for symlinks: Linux keeps no `user.*` attributes on them.
+const OVERRIDE_KEY: &[u8] = b"user.containers.override_stat\0";
+
+/// The parts of an override value; a part that is `x`, missing or malformed is `None`.
+fn parse_override(buf: &[u8]) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let mut items = buf.split(|c| *c == b':');
+    let mut part = |radix| {
+        items
+            .next()
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(|v| u32::from_str_radix(v.trim_end_matches('\0'), radix).ok())
+    };
+    let uid = part(10);
+    let gid = part(10);
+    let mode = part(8);
+    (uid, gid, mode)
+}
+
+/// An override value of `parse_override`'s form.
+fn format_override(uid: Option<u32>, gid: Option<u32>, mode: Option<u32>) -> String {
+    let dec = |v: Option<u32>| v.map_or("x".to_string(), |v| v.to_string());
+    let oct = mode.map_or("x".to_string(), |m| format!("0{m:o}"));
+    format!("{}:{}:{oct}", dec(uid), dec(gid))
+}
+
+/// `st` as the guest sees it under an override: the owner and group it names, and its mode
+/// (permission bits, or the whole mode when it carries a file type).
+fn apply_override(st: &mut libc::stat64, o: (Option<u32>, Option<u32>, Option<u32>)) {
+    if let Some(uid) = o.0 {
+        st.st_uid = uid;
+    }
+    if let Some(gid) = o.1 {
+        st.st_gid = gid;
+    }
+    if let Some(mode) = o.2 {
+        st.st_mode = if mode & libc::S_IFMT == 0 {
+            (st.st_mode & libc::S_IFMT) | (mode & !libc::S_IFMT)
+        } else {
+            mode
+        };
+    }
+}
+
+/// The `/proc/self/fd` path of `fd`: the extended attribute calls follow it to the file itself,
+/// which works for the `O_PATH` descriptors the server keeps.
+fn fd_path(fd: RawFd) -> CString {
+    CString::new(format!("/proc/self/fd/{fd}")).expect("no NUL in a number")
+}
+
+/// The override of the file open as `fd` (not a symlink), if it has one.
+fn read_override(fd: RawFd) -> Option<(Option<u32>, Option<u32>, Option<u32>)> {
+    let mut buf = [0u8; 64];
+    let path = fd_path(fd);
+    // Safe because this only writes into `buf`, at most its length.
+    let n = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            OVERRIDE_KEY.as_ptr() as *const libc::c_char,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+        )
+    };
+    (n >= 0).then(|| parse_override(&buf[..n as usize]))
+}
+
+/// Write the override of the file open as `fd` (not a symlink).
+fn write_override(fd: RawFd, value: &str) -> io::Result<()> {
+    let path = fd_path(fd);
+    // Safe because this only reads `value` and we check the return value.
+    let res = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            OVERRIDE_KEY.as_ptr() as *const libc::c_char,
+            value.as_ptr() as *const libc::c_void,
+            value.len(),
+            0,
+        )
+    };
+    if res == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether a stat of this type can carry an override.
+fn can_override(mode: u32) -> bool {
+    matches!(mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
+}
+
+/// A `listxattr` list (NUL-terminated names) without the override's name.
+fn without_override(list: &[u8]) -> Vec<u8> {
+    list.split_inclusive(|c| *c == 0)
+        .filter(|n| *n != OVERRIDE_KEY)
+        .flat_map(|n| n.iter().copied())
+        .collect()
+}
+
 /// The caching policy that the file system should report to the FUSE client. By default the FUSE
 /// protocol uses close-to-open consistency. This means that any cached contents of the file are
 /// invalidated the next time that file is opened.
@@ -888,7 +990,8 @@ impl PassthroughFs {
         // Safe because we just opened this fd.
         let f = unsafe { File::from_raw_fd(fd) };
 
-        let (st, mnt_id) = statx(&f)?;
+        let (mut st, mnt_id) = statx(&f)?;
+        self.guest_stat(&f, &mut st);
 
         let mut attr_flags: u32 = 0;
 
@@ -1295,7 +1398,8 @@ impl PassthroughFs {
     fn do_getattr(&self, ctx: Context, inode: Inode) -> io::Result<(libc::stat64, Duration)> {
         let data = self.inode_or_open(inode)?;
 
-        let st = stat(&data.file)?;
+        let mut st = stat(&data.file)?;
+        self.guest_stat(&data.file, &mut st);
         data.told.back(ctx.pid as u32);
         self.told(&ctx, &data, version(&st));
 
@@ -1313,6 +1417,67 @@ impl PassthroughFs {
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+
+    /// Whether the guest's ownership is kept in overrides: the server cannot change a host
+    /// file's owner (no `CAP_SETUID`, so no `CAP_CHOWN` either in practice).
+    fn virtual_owner(&self) -> bool {
+        self.my_uid.is_some()
+    }
+
+    /// `st` of `file` as the guest sees it.
+    fn guest_stat(&self, file: &File, st: &mut libc::stat64) {
+        if self.virtual_owner() && can_override(st.st_mode) {
+            if let Some(o) = read_override(file.as_raw_fd()) {
+                apply_override(st, o);
+            }
+        }
+    }
+
+    /// Record a new file's owner (the guest's caller) in its override.
+    fn own_new(&self, ctx: &Context, parent: &InodeData, name: &CStr) -> io::Result<()> {
+        if !self.virtual_owner() {
+            return Ok(());
+        }
+        // Safe because this doesn't modify any memory and we check the return value.
+        let fd = unsafe {
+            libc::openat(
+                parent.file.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Safe because we just opened this fd.
+        let f = unsafe { File::from_raw_fd(fd) };
+        let st = stat(&f)?;
+        if !can_override(st.st_mode) {
+            return Ok(());
+        }
+        write_override(fd, &format_override(Some(ctx.uid), Some(ctx.gid), None))
+    }
+
+    /// chown for the guest when the server cannot: the override's owner and group.
+    fn chown_virtual(&self, file: &File, uid: u32, gid: u32) -> io::Result<()> {
+        let st = stat(file)?;
+        if !can_override(st.st_mode) {
+            // A symlink keeps no override: its owner stays the host's.
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
+        let (ou, og, om) = read_override(file.as_raw_fd()).unwrap_or((None, None, None));
+        let uid = if uid == u32::MAX { ou } else { Some(uid) };
+        let gid = if gid == u32::MAX { og } else { Some(gid) };
+        write_override(file.as_raw_fd(), &format_override(uid, gid, om))
+    }
+
+    /// After a chmod: a mode kept in the override follows the host's new mode.
+    fn chmod_virtual(&self, file: &File) -> io::Result<()> {
+        if let Some((u, g, Some(_))) = read_override(file.as_raw_fd()) {
+            write_override(file.as_raw_fd(), &format_override(u, g, None))?;
+        }
+        Ok(())
     }
 
     fn set_creds(
@@ -1570,6 +1735,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::mkdirat(data.file.as_raw_fd(), name.as_ptr(), mode & !umask) };
         if res == 0 {
+            self.own_new(&ctx, &data, name)?;
             self.entry(ctx, parent, name)
         } else {
             Err(io::Error::last_os_error())
@@ -1683,6 +1849,7 @@ impl FileSystem for PassthroughFs {
             flags as i32 | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             mode & !(umask & 0o777),
         )?;
+        self.own_new(&ctx, &data, name)?;
 
         let entry = self.entry(ctx, parent, name)?;
 
@@ -1848,9 +2015,24 @@ impl FileSystem for PassthroughFs {
             if res < 0 {
                 return Err(io::Error::last_os_error());
             }
+            if self.virtual_owner() {
+                self.chmod_virtual(&inode_data.file)?;
+            }
         }
 
-        if valid.intersects(SetattrValid::UID | SetattrValid::GID) {
+        if valid.intersects(SetattrValid::UID | SetattrValid::GID) && self.virtual_owner() {
+            let uid = if valid.contains(SetattrValid::UID) {
+                attr.st_uid
+            } else {
+                u32::MAX
+            };
+            let gid = if valid.contains(SetattrValid::GID) {
+                attr.st_gid
+            } else {
+                u32::MAX
+            };
+            self.chown_virtual(&inode_data.file, uid, gid)?;
+        } else if valid.intersects(SetattrValid::UID | SetattrValid::GID) {
             let uid = if valid.contains(SetattrValid::UID) {
                 attr.st_uid
             } else {
@@ -2015,6 +2197,7 @@ impl FileSystem for PassthroughFs {
         if res < 0 {
             Err(io::Error::last_os_error())
         } else {
+            self.own_new(&ctx, &data, name)?;
             self.entry(ctx, parent, name)
         }
     }
@@ -2179,7 +2362,8 @@ impl FileSystem for PassthroughFs {
     fn access(&self, ctx: Context, inode: Inode, mask: u32) -> io::Result<()> {
         let data = self.inode_or_open(inode)?;
 
-        let st = stat(&data.file)?;
+        let mut st = stat(&data.file)?;
+        self.guest_stat(&data.file, &mut st);
         let mode = mask as i32 & (libc::R_OK | libc::W_OK | libc::X_OK);
 
         if mode == libc::F_OK {
@@ -2237,6 +2421,10 @@ impl FileSystem for PassthroughFs {
         if !self.cfg.xattr {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
         }
+        // The server's own record of the guest's ownership is not the guest's to change.
+        if self.virtual_owner() && name.to_bytes_with_nul() == OVERRIDE_KEY {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
 
         self.check_change(&ctx, inode, false, false)?;
 
@@ -2288,6 +2476,10 @@ impl FileSystem for PassthroughFs {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
         }
 
+        if self.virtual_owner() && name.to_bytes_with_nul() == OVERRIDE_KEY {
+            return Err(io::Error::from_raw_os_error(libc::ENODATA));
+        }
+
         let mut buf = vec![0; size as usize];
 
         // The f{set,get,remove,list}xattr functions don't work on an fd opened with `O_PATH` so we
@@ -2334,6 +2526,10 @@ impl FileSystem for PassthroughFs {
         if !self.cfg.xattr {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
         }
+        // The whole list, without the server's own record of the guest's ownership.
+        let hide = self.virtual_owner();
+        let want = size;
+        let size = if hide { u16::MAX as u32 } else { size };
 
         let mut buf = vec![0; size as usize];
 
@@ -2363,6 +2559,18 @@ impl FileSystem for PassthroughFs {
             return Err(io::Error::last_os_error());
         }
 
+        if hide {
+            buf.resize(res as usize, 0);
+            let names = without_override(&buf);
+            return if want == 0 {
+                Ok(ListxattrReply::Count(names.len() as u32))
+            } else if names.len() > want as usize {
+                Err(io::Error::from_raw_os_error(libc::ERANGE))
+            } else {
+                Ok(ListxattrReply::Names(names))
+            };
+        }
+
         if size == 0 {
             Ok(ListxattrReply::Count(res as u32))
         } else {
@@ -2374,6 +2582,10 @@ impl FileSystem for PassthroughFs {
     fn removexattr(&self, ctx: Context, inode: Inode, name: &CStr) -> io::Result<()> {
         if !self.cfg.xattr {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+        }
+
+        if self.virtual_owner() && name.to_bytes_with_nul() == OVERRIDE_KEY {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
         }
 
         // chown and the like do this first, in the same call.
@@ -2675,6 +2887,90 @@ mod share_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn override_values_round_trip() {
+        assert_eq!(parse_override(b"0:0:0644"), (Some(0), Some(0), Some(0o644)));
+        assert_eq!(parse_override(b"1000:x:x"), (Some(1000), None, None));
+        assert_eq!(parse_override(b"x:5"), (None, Some(5), None));
+        assert_eq!(parse_override(b"junk"), (None, None, None));
+        // The runtime writes modes without the leading 0.
+        assert_eq!(parse_override(b"0:0:755"), (Some(0), Some(0), Some(0o755)));
+        for v in [
+            (Some(0), Some(0), Some(0o4755)),
+            (Some(7), None, None),
+            (None, None, None),
+        ] {
+            assert_eq!(parse_override(format_override(v.0, v.1, v.2).as_bytes()), v);
+        }
+    }
+
+    #[test]
+    fn an_override_changes_owner_group_and_permissions_not_the_type() {
+        let mut st: libc::stat64 = unsafe { std::mem::zeroed() };
+        st.st_mode = libc::S_IFREG | 0o600;
+        st.st_uid = 1001;
+        st.st_gid = 1001;
+        apply_override(&mut st, (Some(0), None, Some(0o444)));
+        assert_eq!((st.st_uid, st.st_gid), (0, 1001));
+        assert_eq!(st.st_mode, libc::S_IFREG | 0o444);
+        apply_override(&mut st, (None, Some(0), None));
+        assert_eq!(
+            (st.st_uid, st.st_gid, st.st_mode),
+            (0, 0, libc::S_IFREG | 0o444)
+        );
+    }
+
+    #[test]
+    fn the_override_is_left_out_of_a_listing() {
+        let mut list = b"user.a\0".to_vec();
+        list.extend_from_slice(OVERRIDE_KEY);
+        list.extend_from_slice(b"security.capability\0");
+        assert_eq!(without_override(&list), b"user.a\0security.capability\0");
+        assert_eq!(without_override(OVERRIDE_KEY), b"");
+    }
+
+    /// On a host file system with user xattrs: an override written through the `O_PATH`
+    /// descriptor the server keeps is read back, for a file and a folder, and a symlink takes
+    /// none.
+    #[test]
+    fn overrides_are_kept_through_o_path_descriptors() {
+        let dir = std::env::temp_dir().join(format!("krun-override-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("f"), b"x").unwrap();
+        std::os::unix::fs::symlink("f", dir.join("l")).unwrap();
+        let open = |n: &str| {
+            let p = CString::new(dir.join(n).to_str().unwrap()).unwrap();
+            let fd = unsafe {
+                libc::open(
+                    p.as_ptr(),
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            assert!(fd >= 0);
+            unsafe { File::from_raw_fd(fd) }
+        };
+        let f = open("f");
+        match write_override(f.as_raw_fd(), "0:0:x") {
+            Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => {
+                eprintln!("no user xattrs on {}; skipped", dir.display());
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            r => r.unwrap(),
+        }
+        assert_eq!(read_override(f.as_raw_fd()), Some((Some(0), Some(0), None)));
+        let d = open("d");
+        write_override(d.as_raw_fd(), "5:6:0750").unwrap();
+        assert_eq!(
+            read_override(d.as_raw_fd()),
+            Some((Some(5), Some(6), Some(0o750)))
+        );
+        let l = open("l");
+        assert!(!can_override(stat(&l).unwrap().st_mode));
+        assert!(can_override(stat(&f).unwrap().st_mode) && can_override(stat(&d).unwrap().st_mode));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // A non-zero uid the server can be made to run as, plus a guest
     // uid distinct from it and from root. Both must be mappable when
