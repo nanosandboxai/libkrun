@@ -1834,8 +1834,14 @@ static int write_at(int dirfd, const char *path, const char *text)
         return -1;
     }
     n = write(fd, text, strlen(text));
+    if (n != (ssize_t)strlen(text)) {
+        int err = n < 0 ? errno : EIO;
+        close(fd);
+        errno = err;
+        return -1;
+    }
     close(fd);
-    return n == (ssize_t)strlen(text) ? 0 : -1;
+    return 0;
 }
 
 static void monitor_prepare_cgroups(void)
@@ -1852,18 +1858,44 @@ static void monitor_prepare_cgroups(void)
     if (monitor_cg < 0) {
         monitor_stop_vm("not usable (no /sys/fs/cgroup)");
     }
-    /* Every controller for the workload's cgroups (Docker's included). */
+    /*
+     * The cpu controller first, and it must come on: the relay holds its
+     * own cpu.weight with it, and the workload (Docker's --cpus) needs it.
+     * The relay's tick thread is realtime by now (it switches before its
+     * ready byte), so a kernel with CONFIG_RT_GROUP_SCHED refuses this
+     * write (EINVAL: a realtime task outside the root cgroup). The
+     * firmware's activity overlay keeps that option off; a kernel that has
+     * it cannot run the relay as designed, so the start is refused.
+     */
+    if (write_at(monitor_cg, "cgroup.subtree_control", "+cpu") < 0) {
+        printf("nanosandbox: cgroup controller cpu not enabled: %s%s\n", strerror(errno),
+               errno == EINVAL ? " (a guest kernel with CONFIG_RT_GROUP_SCHED? "
+                                 "it needs the firmware's activity overlay)"
+                               : "");
+        monitor_stop_vm("not usable (no cpu controller for its cgroup and the workload's)");
+    }
+    /* Every other controller for the workload's cgroups (Docker's
+     * included). One that cannot be enabled is named on the console; the
+     * workload then runs without it. */
     fd = openat(monitor_cg, "cgroup.controllers", O_RDONLY | O_CLOEXEC);
     n = fd >= 0 ? read(fd, ctrls, sizeof(ctrls) - 1) : -1;
     if (fd >= 0) {
         close(fd);
     }
-    if (n > 0) {
+    if (n <= 0) {
+        printf("nanosandbox: cgroup.controllers not readable: only cpu is enabled\n");
+    } else {
         ctrls[n] = '\0';
         for (tok = strtok_r(ctrls, " \n", &save); tok; tok = strtok_r(NULL, " \n", &save)) {
             char plus[64];
+            if (strcmp(tok, "cpu") == 0) {
+                continue;
+            }
             snprintf(plus, sizeof(plus), "+%s", tok);
-            (void)write_at(monitor_cg, "cgroup.subtree_control", plus);
+            if (write_at(monitor_cg, "cgroup.subtree_control", plus) < 0) {
+                printf("nanosandbox: cgroup controller %s not enabled: %s\n", tok,
+                       strerror(errno));
+            }
         }
     }
     if ((mkdirat(monitor_cg, MONITOR_WL, 0755) < 0 && errno != EEXIST) ||
