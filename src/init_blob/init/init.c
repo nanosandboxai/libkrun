@@ -1844,12 +1844,46 @@ static int write_at(int dirfd, const char *path, const char *text)
     return 0;
 }
 
+/* Whether `name` is in the comma-separated `list`. */
+static int monitor_listed(const char *list, const char *name)
+{
+    size_t len = strlen(name);
+    const char *p = list;
+
+    while (p && *p) {
+        const char *end = strchr(p, ',');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        if (n == len && strncmp(p, name, len) == 0) {
+            return 1;
+        }
+        p = end ? end + 1 : NULL;
+    }
+    return 0;
+}
+
 static void monitor_prepare_cgroups(void)
 {
     char ctrls[512];
     ssize_t n;
     int fd;
     char *tok, *save = NULL;
+    /*
+     * KRUN_MONITOR_CGROUPS: the controllers to enable for the workload's
+     * cgroups next to cpu, comma-separated ("" = none). Unset (an older
+     * runtime, or a sandbox that needs them all): every controller the
+     * kernel lists. An enabled controller accounts for every process of
+     * the workload, used or not (memory and io together: about one point
+     * of run time on a disk root), so the runtime lists only what the
+     * sandbox needs. Not passed on to the workload.
+     */
+    char *want = getenv("KRUN_MONITOR_CGROUPS");
+    char want_buf[256];
+
+    if (want) {
+        snprintf(want_buf, sizeof(want_buf), "%s", want);
+        want = want_buf;
+        unsetenv("KRUN_MONITOR_CGROUPS");
+    }
 
     if (monitor_pid <= 0 || access("/sys/fs/cgroup/cgroup.controllers", F_OK) != 0) {
         return;
@@ -1874,9 +1908,10 @@ static void monitor_prepare_cgroups(void)
                                : "");
         monitor_stop_vm("not usable (no cpu controller for its cgroup and the workload's)");
     }
-    /* Every other controller for the workload's cgroups (Docker's
-     * included). One that cannot be enabled is named on the console; the
-     * workload then runs without it. */
+    /* The other controllers for the workload's cgroups (Docker's
+     * included): those the runtime listed, or all. One that cannot be
+     * enabled is named on the console; the workload then runs without
+     * it. */
     fd = openat(monitor_cg, "cgroup.controllers", O_RDONLY | O_CLOEXEC);
     n = fd >= 0 ? read(fd, ctrls, sizeof(ctrls) - 1) : -1;
     if (fd >= 0) {
@@ -1888,7 +1923,7 @@ static void monitor_prepare_cgroups(void)
         ctrls[n] = '\0';
         for (tok = strtok_r(ctrls, " \n", &save); tok; tok = strtok_r(NULL, " \n", &save)) {
             char plus[64];
-            if (strcmp(tok, "cpu") == 0) {
+            if (strcmp(tok, "cpu") == 0 || (want && !monitor_listed(want, tok))) {
                 continue;
             }
             snprintf(plus, sizeof(plus), "+%s", tok);
