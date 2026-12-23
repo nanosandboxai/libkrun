@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <sys/syscall.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1638,10 +1639,12 @@ static void scrub_workload_env(void)
 #define MONITOR_STOP_BYTE 'S'
 
 /* Without any byte from the relay over this many checks, at least 100 ms
- * apart (about 500 ms), the relay is frozen, starved or stuck: init stops
+ * apart (about 2.5 s), the relay is frozen, starved or stuck: init stops
  * the VM. Counted per check, not by elapsed time, so a paused and resumed
- * VM (whose clock jumps) is not taken for a stalled relay. */
-#define MONITOR_TICK_CHECKS 5
+ * VM (whose clock jumps) is not taken for a stalled relay; 2.5 s leaves a
+ * host that deschedules one vCPU for a while room, well inside the host's
+ * own 6 s heartbeat gap. */
+#define MONITOR_TICK_CHECKS 25
 
 /* A graceful stop (the relay's 'S'): the workload gets SIGTERM, then
  * SIGKILL after this long; init's own drain follows as at any end. */
@@ -1808,6 +1811,133 @@ static void spawn_monitor_relay(void)
     }
 }
 
+/*
+ * The workload's cgroup (cgroup v2): every process init starts for the
+ * workload (the workload itself, the exec agent and so its exec sessions,
+ * and what Docker or runc create under them) lives under
+ * /sys/fs/cgroup/nanosb-workload, in a cgroup namespace rooted there with
+ * its own cgroup2 mount at /sys/fs/cgroup. The sensor refuses writes to the
+ * root cgroup's cgroup.procs and cgroup.threads to everyone but init and
+ * the relay, so no other process can move init (in the root) or the relay
+ * (in /nanosb-relay): every such move has the root as common ancestor.
+ * Inside the namespace the workload's processes sit in /init, so its root
+ * (nanosb-workload) stays empty and Docker can enable controllers there.
+ */
+#define MONITOR_WL "nanosb-workload"
+static int monitor_cg = -1; /* the real /sys/fs/cgroup (-1: not in use) */
+
+static int write_at(int dirfd, const char *path, const char *text)
+{
+    int fd = openat(dirfd, path, O_WRONLY | O_CLOEXEC);
+    ssize_t n;
+    if (fd < 0) {
+        return -1;
+    }
+    n = write(fd, text, strlen(text));
+    close(fd);
+    return n == (ssize_t)strlen(text) ? 0 : -1;
+}
+
+static void monitor_prepare_cgroups(void)
+{
+    char ctrls[512];
+    ssize_t n;
+    int fd;
+    char *tok, *save = NULL;
+
+    if (monitor_pid <= 0 || access("/sys/fs/cgroup/cgroup.controllers", F_OK) != 0) {
+        return;
+    }
+    monitor_cg = open("/sys/fs/cgroup", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (monitor_cg < 0) {
+        monitor_stop_vm("not usable (no /sys/fs/cgroup)");
+    }
+    /* Every controller for the workload's cgroups (Docker's included). */
+    fd = openat(monitor_cg, "cgroup.controllers", O_RDONLY | O_CLOEXEC);
+    n = fd >= 0 ? read(fd, ctrls, sizeof(ctrls) - 1) : -1;
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (n > 0) {
+        ctrls[n] = '\0';
+        for (tok = strtok_r(ctrls, " \n", &save); tok; tok = strtok_r(NULL, " \n", &save)) {
+            char plus[64];
+            snprintf(plus, sizeof(plus), "+%s", tok);
+            (void)write_at(monitor_cg, "cgroup.subtree_control", plus);
+        }
+    }
+    if ((mkdirat(monitor_cg, MONITOR_WL, 0755) < 0 && errno != EEXIST) ||
+        (mkdirat(monitor_cg, MONITOR_WL "/init", 0755) < 0 && errno != EEXIST)) {
+        printf("nanosandbox: workload cgroup: %s\n", strerror(errno));
+        monitor_stop_vm("not usable (no workload cgroup)");
+    }
+}
+
+/* Init's side after forking a workload process: put it into the
+ * workload's cgroup, then let it go on (`go` is the pipe's write end). */
+static void monitor_place(pid_t pid, int go)
+{
+    char num[16];
+
+    if (monitor_cg < 0) {
+        return;
+    }
+    snprintf(num, sizeof(num), "%d", (int)pid);
+    if (write_at(monitor_cg, MONITOR_WL "/cgroup.procs", num) < 0) {
+        printf("nanosandbox: workload cgroup: %s\n", strerror(errno));
+        kill(pid, SIGKILL);
+        monitor_stop_vm("not usable (cannot place the workload)");
+    }
+    if (write(go, "g", 1) != 1) {
+        kill(pid, SIGKILL);
+    }
+    close(go);
+}
+
+/* The child's side, before exec: wait for init, enter the cgroup namespace
+ * rooted at nanosb-workload, move into its /init and mount the namespace's
+ * own cgroup2 view over /sys/fs/cgroup. */
+static int monitor_enter(int wait_fd)
+{
+    char c;
+
+    if (monitor_cg < 0) {
+        return 0;
+    }
+    if (read(wait_fd, &c, 1) != 1) {
+        return -1;
+    }
+    close(wait_fd);
+    /* unshare(CLONE_NEWCGROUP); the libc wrapper needs _GNU_SOURCE. */
+    if (syscall(SYS_unshare, 0x02000000) < 0 ||
+        write_at(monitor_cg, MONITOR_WL "/init/cgroup.procs", "0") < 0) {
+        return -1;
+    }
+    close(monitor_cg);
+    /* The kernel refuses the same superblock on top of itself: detach the
+     * view below first (init keeps its directory fd; nothing else needs
+     * the root's view, and it stays out of the workload's reach). */
+    if (umount2("/sys/fs/cgroup", MNT_DETACH) < 0 ||
+        mount("cgroup2", "/sys/fs/cgroup", "cgroup2",
+              MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RELATIME, NULL) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+/* A pipe for monitor_place / monitor_enter (both ends -1 when unused). */
+static void monitor_go_pipe(int p[2])
+{
+    p[0] = p[1] = -1;
+    if (monitor_cg >= 0) {
+        if (pipe(p) < 0) {
+            monitor_stop_vm("not usable (pipe)");
+        }
+        fcntl(p[0], F_SETFD, FD_CLOEXEC);
+        fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    }
+}
+
 /* Main's reaper saw `pid` exit: the relay's end stops the VM. */
 static void monitor_reaped(pid_t pid)
 {
@@ -1889,7 +2019,7 @@ static int monitor_wait_workload(pid_t child)
         if (now - last_check >= 100) {
             last_check = now;
             if (++idle >= MONITOR_TICK_CHECKS) {
-                monitor_stop_vm("stalled (no tick for about 500 ms)");
+                monitor_stop_vm("stalled (no tick for about 2.5 s)");
             }
         }
         if (kill_at != 0 && now >= kill_at) {
@@ -2113,12 +2243,20 @@ static int spawn_exec_agent(void)
         port = colon + 1;
     }
 
+    int go[2];
+    monitor_go_pipe(go);
     pid = fork();
     if (pid < 0) {
         printf("Warning: exec agent fork failed: %s\n", strerror(errno));
         return -1;
     }
     if (pid == 0) {
+        if (go[1] >= 0) {
+            close(go[1]);
+        }
+        if (monitor_enter(go[0]) < 0) {
+            _exit(127);
+        }
         /* Detach from PID 1's session/controlling terminal. */
         setsid();
         devnull = open("/dev/null", O_RDWR);
@@ -2132,6 +2270,10 @@ static int spawn_exec_agent(void)
         }
         execl(path, path, port, (char *)NULL);
         _exit(127);
+    }
+    if (go[0] >= 0) {
+        close(go[0]);
+        monitor_place(pid, go[1]);
     }
 
     return 0;
@@ -2457,6 +2599,7 @@ int main(int argc, char **argv)
             /* Before the env file: the relay never inherits workload
              * secrets. Fails closed (stops the VM) when it cannot run. */
             spawn_monitor_relay();
+            monitor_prepare_cgroups();
             if (load_env_file() < 0) {
                 printf("Warning: env file load failed (continuing)\n");
             }
@@ -2639,6 +2782,10 @@ int main(int argc, char **argv)
     monitor_check_alive();
 #endif
 
+    int wl_go[2] = { -1, -1 };
+#if __linux__
+    monitor_go_pipe(wl_go);
+#endif
     // We need to fork ourselves, because pid 1 cannot doesn't receive SIGINT
     // signal
     int child = fork();
@@ -2648,6 +2795,15 @@ int main(int argc, char **argv)
         exit(125);
     }
     if (child == 0) { // child
+#if __linux__
+        if (wl_go[1] >= 0) {
+            close(wl_go[1]);
+        }
+        if (monitor_enter(wl_go[0]) < 0) {
+            printf("nanosandbox: cannot enter the workload's cgroup: %s\n", strerror(errno));
+            exit(125);
+        }
+#endif
     exec_init:
 #if __FreeBSD__
         open_console();
@@ -2678,6 +2834,12 @@ int main(int argc, char **argv)
             }
         }
     } else { // parent
+#if __linux__
+        if (wl_go[0] >= 0) {
+            close(wl_go[0]);
+            monitor_place(child, wl_go[1]);
+        }
+#endif
         // Wait until the workload's entrypoint has exited, ignoring any other
         // children.
 #if __linux__
