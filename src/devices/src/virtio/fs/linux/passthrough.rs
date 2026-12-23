@@ -631,6 +631,11 @@ pub struct PassthroughFs {
     my_gid: Option<libc::gid_t>,
     cap_fowner: bool,
 
+    /// The guest's owner and group of symlinks, fifos, sockets and device nodes, by (device,
+    /// inode), when the server cannot chown (`virtual_owner`): Linux keeps no `user.*` xattr
+    /// on them, so these live only as long as the server.
+    link_owners: RwLock<BTreeMap<(u64, u64), (u32, u32)>>,
+
     cfg: Config,
 }
 
@@ -705,6 +710,7 @@ impl PassthroughFs {
             my_uid,
             my_gid,
             cap_fowner,
+            link_owners: RwLock::new(BTreeMap::new()),
             cfg,
         })
     }
@@ -1427,11 +1433,30 @@ impl PassthroughFs {
 
     /// `st` of `file` as the guest sees it.
     fn guest_stat(&self, file: &File, st: &mut libc::stat64) {
-        if self.virtual_owner() && can_override(st.st_mode) {
+        if !self.virtual_owner() {
+            return;
+        }
+        if can_override(st.st_mode) {
             if let Some(o) = read_override(file.as_raw_fd()) {
                 apply_override(st, o);
             }
+        } else {
+            let key = (st.st_dev, st.st_ino);
+            if let Some((u, g)) = self.link_owners.read().unwrap().get(&key) {
+                st.st_uid = *u;
+                st.st_gid = *g;
+            }
         }
+    }
+
+    /// Note the guest's owner of a file that keeps no override (see `link_owners`).
+    fn own_link(&self, st: &libc::stat64, uid: u32, gid: u32) {
+        let key = (st.st_dev, st.st_ino);
+        let mut m = self.link_owners.write().unwrap();
+        let (ou, og) = m.get(&key).copied().unwrap_or((st.st_uid, st.st_gid));
+        let uid = if uid == u32::MAX { ou } else { uid };
+        let gid = if gid == u32::MAX { og } else { gid };
+        m.insert(key, (uid, gid));
     }
 
     /// Record a new file's owner (the guest's caller) in its override.
@@ -1454,6 +1479,7 @@ impl PassthroughFs {
         let f = unsafe { File::from_raw_fd(fd) };
         let st = stat(&f)?;
         if !can_override(st.st_mode) {
+            self.own_link(&st, ctx.uid, ctx.gid);
             return Ok(());
         }
         write_override(fd, &format_override(Some(ctx.uid), Some(ctx.gid), None))
@@ -1463,8 +1489,8 @@ impl PassthroughFs {
     fn chown_virtual(&self, file: &File, uid: u32, gid: u32) -> io::Result<()> {
         let st = stat(file)?;
         if !can_override(st.st_mode) {
-            // A symlink keeps no override: its owner stays the host's.
-            return Err(io::Error::from_raw_os_error(libc::EPERM));
+            self.own_link(&st, uid, gid);
+            return Ok(());
         }
         let (ou, og, om) = read_override(file.as_raw_fd()).unwrap_or((None, None, None));
         let uid = if uid == u32::MAX { ou } else { Some(uid) };
@@ -2256,6 +2282,7 @@ impl FileSystem for PassthroughFs {
         let res =
             unsafe { libc::symlinkat(linkname.as_ptr(), data.file.as_raw_fd(), name.as_ptr()) };
         if res == 0 {
+            self.own_new(&ctx, &data, name)?;
             self.entry(ctx, parent, name)
         } else {
             Err(io::Error::last_os_error())
