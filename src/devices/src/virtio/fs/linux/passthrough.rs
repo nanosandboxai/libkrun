@@ -395,12 +395,43 @@ fn can_override(mode: u32) -> bool {
     matches!(mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
 }
 
-/// A `listxattr` list (NUL-terminated names) without the override's name.
-fn without_override(list: &[u8]) -> Vec<u8> {
-    list.split_inclusive(|c| *c == 0)
-        .filter(|n| *n != OVERRIDE_KEY)
-        .flat_map(|n| n.iter().copied())
-        .collect()
+/// Where a server that cannot set `trusted.*` attributes (an unprivileged host user) keeps
+/// the guest's: under `user.virtiofs.`, as virtiofsd's `--xattrmap` does. overlayfs, Docker's
+/// storage driver among others, needs them on its upper and work directories.
+const MAPPED_PREFIX: &[u8] = b"user.virtiofs.";
+
+/// The host name of a guest attribute name when attributes are mapped: `trusted.*` under
+/// [`MAPPED_PREFIX`]; `None` for a name the guest may not use (the override, or a name that
+/// is already a mapped one, which would alias a mapped attribute).
+fn host_xattr_name(name: &[u8]) -> Option<Vec<u8>> {
+    if name.starts_with(MAPPED_PREFIX) || name == &OVERRIDE_KEY[..OVERRIDE_KEY.len() - 1] {
+        return None;
+    }
+    let mut out = Vec::with_capacity(name.len() + MAPPED_PREFIX.len());
+    if name.starts_with(b"trusted.") {
+        out.extend_from_slice(MAPPED_PREFIX);
+    }
+    out.extend_from_slice(name);
+    Some(out)
+}
+
+/// A host `listxattr` list (NUL-terminated names) as the guest sees it: mapped names back
+/// under their own, the override and any other `user.virtiofs.` name left out.
+fn guest_xattr_list(list: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(list.len());
+    for n in list.split_inclusive(|c| *c == 0) {
+        if n == OVERRIDE_KEY {
+            continue;
+        }
+        if let Some(rest) = n.strip_prefix(MAPPED_PREFIX) {
+            if rest.starts_with(b"trusted.") {
+                out.extend_from_slice(rest);
+            }
+            continue;
+        }
+        out.extend_from_slice(n);
+    }
+    out
 }
 
 /// The caching policy that the file system should report to the FUSE client. By default the FUSE
@@ -1431,6 +1462,16 @@ impl PassthroughFs {
         self.my_uid.is_some()
     }
 
+    /// The host name of guest attribute `name` (mapped only when `virtual_owner`); `refuse`
+    /// is the error for a name the guest may not use.
+    fn host_xattr(&self, name: &CStr, refuse: i32) -> io::Result<CString> {
+        if !self.virtual_owner() {
+            return Ok(name.to_owned());
+        }
+        let host = host_xattr_name(name.to_bytes()).ok_or(io::Error::from_raw_os_error(refuse))?;
+        CString::new(host).map_err(|_| einval())
+    }
+
     /// `st` of `file` as the guest sees it.
     fn guest_stat(&self, file: &File, st: &mut libc::stat64) {
         if !self.virtual_owner() {
@@ -2448,10 +2489,10 @@ impl FileSystem for PassthroughFs {
         if !self.cfg.xattr {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
         }
-        // The server's own record of the guest's ownership is not the guest's to change.
-        if self.virtual_owner() && name.to_bytes_with_nul() == OVERRIDE_KEY {
-            return Err(io::Error::from_raw_os_error(libc::EPERM));
-        }
+        // The server's own record of the guest's ownership is not the guest's to change, and
+        // trusted.* is kept under user.virtiofs. when the server cannot set it.
+        let name = self.host_xattr(name, libc::EPERM)?;
+        let name = name.as_c_str();
 
         self.check_change(&ctx, inode, false, false)?;
 
@@ -2503,9 +2544,8 @@ impl FileSystem for PassthroughFs {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
         }
 
-        if self.virtual_owner() && name.to_bytes_with_nul() == OVERRIDE_KEY {
-            return Err(io::Error::from_raw_os_error(libc::ENODATA));
-        }
+        let name = self.host_xattr(name, libc::ENODATA)?;
+        let name = name.as_c_str();
 
         let mut buf = vec![0; size as usize];
 
@@ -2553,7 +2593,7 @@ impl FileSystem for PassthroughFs {
         if !self.cfg.xattr {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
         }
-        // The whole list, without the server's own record of the guest's ownership.
+        // The whole list as the guest sees it (see `guest_xattr_list`).
         let hide = self.virtual_owner();
         let want = size;
         let size = if hide { u16::MAX as u32 } else { size };
@@ -2588,7 +2628,7 @@ impl FileSystem for PassthroughFs {
 
         if hide {
             buf.resize(res as usize, 0);
-            let names = without_override(&buf);
+            let names = guest_xattr_list(&buf);
             return if want == 0 {
                 Ok(ListxattrReply::Count(names.len() as u32))
             } else if names.len() > want as usize {
@@ -2611,9 +2651,8 @@ impl FileSystem for PassthroughFs {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
         }
 
-        if self.virtual_owner() && name.to_bytes_with_nul() == OVERRIDE_KEY {
-            return Err(io::Error::from_raw_os_error(libc::EPERM));
-        }
+        let name = self.host_xattr(name, libc::EPERM)?;
+        let name = name.as_c_str();
 
         // chown and the like do this first, in the same call.
         let more = name.to_bytes() == b"security.capability";
@@ -2949,12 +2988,31 @@ mod tests {
     }
 
     #[test]
-    fn the_override_is_left_out_of_a_listing() {
+    fn the_override_is_left_out_of_a_listing_and_trusted_names_come_back() {
         let mut list = b"user.a\0".to_vec();
         list.extend_from_slice(OVERRIDE_KEY);
-        list.extend_from_slice(b"security.capability\0");
-        assert_eq!(without_override(&list), b"user.a\0security.capability\0");
-        assert_eq!(without_override(OVERRIDE_KEY), b"");
+        list.extend_from_slice(b"security.capability\0user.virtiofs.trusted.overlay.opaque\0");
+        list.extend_from_slice(b"user.virtiofs.other\0");
+        assert_eq!(
+            guest_xattr_list(&list),
+            b"user.a\0security.capability\0trusted.overlay.opaque\0"
+        );
+        assert_eq!(guest_xattr_list(OVERRIDE_KEY), b"");
+    }
+
+    #[test]
+    fn trusted_names_map_under_user_virtiofs_and_mapped_names_are_refused() {
+        assert_eq!(
+            host_xattr_name(b"trusted.overlay.opaque").unwrap(),
+            b"user.virtiofs.trusted.overlay.opaque"
+        );
+        assert_eq!(host_xattr_name(b"user.x").unwrap(), b"user.x");
+        assert_eq!(
+            host_xattr_name(b"security.capability").unwrap(),
+            b"security.capability"
+        );
+        assert_eq!(host_xattr_name(b"user.virtiofs.trusted.a"), None);
+        assert_eq!(host_xattr_name(b"user.containers.override_stat"), None);
     }
 
     /// On a host file system with user xattrs: an override written through the `O_PATH`
