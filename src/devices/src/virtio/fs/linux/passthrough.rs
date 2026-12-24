@@ -390,6 +390,15 @@ fn write_override(fd: RawFd, value: &str) -> io::Result<()> {
     }
 }
 
+/// The host permission bits of a file whose guest mode is `mode` when the guest's mode is kept
+/// in its override: the server's own access as the owner added (read and write, and search
+/// for a folder), as the macOS server keeps them. The guest's kernel checks the guest's mode
+/// (virtiofs mounts with `default_permissions`); the host's bits only have to let the server
+/// do what the guest was allowed (overlayfs makes its work folder with mode 0, for one).
+fn host_bits(mode: u32, dir: bool) -> u32 {
+    (mode & 0o7777) | if dir { 0o700 } else { 0o600 }
+}
+
 /// Whether a stat of this type can carry an override.
 fn can_override(mode: u32) -> bool {
     matches!(mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
@@ -1500,8 +1509,15 @@ impl PassthroughFs {
         m.insert(key, (uid, gid));
     }
 
-    /// Record a new file's owner (the guest's caller) in its override.
-    fn own_new(&self, ctx: &Context, parent: &InodeData, name: &CStr) -> io::Result<()> {
+    /// Record a new file's owner (the guest's caller), and its guest mode where the host's
+    /// differs (see `host_bits`), in its override.
+    fn own_new(
+        &self,
+        ctx: &Context,
+        parent: &InodeData,
+        name: &CStr,
+        mode: Option<u32>,
+    ) -> io::Result<()> {
         if !self.virtual_owner() {
             return Ok(());
         }
@@ -1523,7 +1539,8 @@ impl PassthroughFs {
             self.own_link(&st, ctx.uid, ctx.gid);
             return Ok(());
         }
-        write_override(fd, &format_override(Some(ctx.uid), Some(ctx.gid), None))
+        let mode = mode.filter(|m| m & 0o7777 != st.st_mode & 0o7777);
+        write_override(fd, &format_override(Some(ctx.uid), Some(ctx.gid), mode))
     }
 
     /// chown for the guest when the server cannot: the override's owner and group.
@@ -1539,10 +1556,23 @@ impl PassthroughFs {
         write_override(file.as_raw_fd(), &format_override(uid, gid, om))
     }
 
-    /// After a chmod: a mode kept in the override follows the host's new mode.
-    fn chmod_virtual(&self, file: &File) -> io::Result<()> {
-        if let Some((u, g, Some(_))) = read_override(file.as_raw_fd()) {
-            write_override(file.as_raw_fd(), &format_override(u, g, None))?;
+    /// chmod for the guest: the host gets `host_bits` of the new mode, the override the mode
+    /// itself where the two differ.
+    fn chmod_virtual(&self, file: &File, mode: u32) -> io::Result<()> {
+        let st = stat(file)?;
+        if !can_override(st.st_mode) {
+            return Ok(());
+        }
+        let host = host_bits(mode, st.st_mode & libc::S_IFMT == libc::S_IFDIR);
+        let path = fd_path(file.as_raw_fd());
+        // Safe because this doesn't modify any memory and we check the return value.
+        if unsafe { libc::chmod(path.as_ptr(), host) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let (u, g, _) = read_override(file.as_raw_fd()).unwrap_or((None, None, None));
+        let keep = (mode & 0o7777 != host).then_some(mode & 0o7777);
+        if keep.is_some() || u.is_some() || g.is_some() {
+            write_override(file.as_raw_fd(), &format_override(u, g, keep))?;
         }
         Ok(())
     }
@@ -1800,9 +1830,15 @@ impl FileSystem for PassthroughFs {
         let data = self.shared_inode(parent)?;
 
         // Safe because this doesn't modify any memory and we check the return value.
-        let res = unsafe { libc::mkdirat(data.file.as_raw_fd(), name.as_ptr(), mode & !umask) };
+        let guest_mode = mode & !umask;
+        let host_mode = if self.virtual_owner() {
+            host_bits(guest_mode, true)
+        } else {
+            guest_mode
+        };
+        let res = unsafe { libc::mkdirat(data.file.as_raw_fd(), name.as_ptr(), host_mode) };
         if res == 0 {
-            self.own_new(&ctx, &data, name)?;
+            self.own_new(&ctx, &data, name, Some(guest_mode))?;
             self.entry(ctx, parent, name)
         } else {
             Err(io::Error::last_os_error())
@@ -1914,9 +1950,13 @@ impl FileSystem for PassthroughFs {
             data.file.as_raw_fd(),
             name,
             flags as i32 | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            mode & !(umask & 0o777),
+            if self.virtual_owner() {
+                host_bits(mode & !(umask & 0o777), false)
+            } else {
+                mode & !(umask & 0o777)
+            },
         )?;
-        self.own_new(&ctx, &data, name)?;
+        self.own_new(&ctx, &data, name, Some(mode & !(umask & 0o777)))?;
 
         let entry = self.entry(ctx, parent, name)?;
 
@@ -2069,7 +2109,9 @@ impl FileSystem for PassthroughFs {
             Data::ProcPath(pathname)
         };
 
-        if valid.contains(SetattrValid::MODE) {
+        if valid.contains(SetattrValid::MODE) && self.virtual_owner() {
+            self.chmod_virtual(&inode_data.file, attr.st_mode)?;
+        } else if valid.contains(SetattrValid::MODE) {
             // Safe because this doesn't modify any memory and we check the return value.
             let res = unsafe {
                 match data {
@@ -2081,9 +2123,6 @@ impl FileSystem for PassthroughFs {
             };
             if res < 0 {
                 return Err(io::Error::last_os_error());
-            }
-            if self.virtual_owner() {
-                self.chmod_virtual(&inode_data.file)?;
             }
         }
 
@@ -2264,7 +2303,7 @@ impl FileSystem for PassthroughFs {
         if res < 0 {
             Err(io::Error::last_os_error())
         } else {
-            self.own_new(&ctx, &data, name)?;
+            self.own_new(&ctx, &data, name, None)?;
             self.entry(ctx, parent, name)
         }
     }
@@ -2323,7 +2362,7 @@ impl FileSystem for PassthroughFs {
         let res =
             unsafe { libc::symlinkat(linkname.as_ptr(), data.file.as_raw_fd(), name.as_ptr()) };
         if res == 0 {
-            self.own_new(&ctx, &data, name)?;
+            self.own_new(&ctx, &data, name, None)?;
             self.entry(ctx, parent, name)
         } else {
             Err(io::Error::last_os_error())
@@ -2953,6 +2992,14 @@ mod share_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_bits_give_the_server_owner_access_and_keep_the_rest() {
+        assert_eq!(host_bits(0, true), 0o700, "overlayfs' work folder");
+        assert_eq!(host_bits(0o444, false), 0o644);
+        assert_eq!(host_bits(0o4755, false), 0o4755);
+        assert_eq!(host_bits(libc::S_IFDIR | 0o555, true), 0o755);
+    }
 
     #[test]
     fn override_values_round_trip() {
