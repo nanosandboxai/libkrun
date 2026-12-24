@@ -1869,12 +1869,15 @@ static void monitor_prepare_cgroups(void)
     char *tok, *save = NULL;
     /*
      * KRUN_MONITOR_CGROUPS: the controllers to enable for the workload's
-     * cgroups next to cpu, comma-separated ("" = none). Unset (an older
-     * runtime, or a sandbox that needs them all): every controller the
-     * kernel lists. An enabled controller accounts for every process of
-     * the workload, used or not (memory and io together: about one point
-     * of run time on a disk root), so the runtime lists only what the
-     * sandbox needs. Not passed on to the workload.
+     * cgroups, comma-separated ("" = none). Unset (an older runtime, or a
+     * sandbox that needs them all, e.g. with Docker): every controller the
+     * kernel lists, cpu included. An enabled controller accounts for every
+     * process of the workload, used or not (memory and io together: about
+     * one point of run time on a disk root; cpu: 7 to 17 % of exec output
+     * throughput on x86_64), so the runtime lists only what the sandbox
+     * needs: cpu only for Docker (user decision 2026-12-24, "cpu only with
+     * Docker"). Without cpu the relay holds no cpu.weight; its tick thread
+     * stays SCHED_FIFO. Not passed on to the workload.
      */
     char *want = getenv("KRUN_MONITOR_CGROUPS");
     char want_buf[256];
@@ -1893,15 +1896,17 @@ static void monitor_prepare_cgroups(void)
         monitor_stop_vm("not usable (no /sys/fs/cgroup)");
     }
     /*
-     * The cpu controller first, and it must come on: the relay holds its
-     * own cpu.weight with it, and the workload (Docker's --cpus) needs it.
+     * The cpu controller first when it is wanted, and then it must come on:
+     * the relay holds its own cpu.weight with it, and the workload
+     * (Docker's --cpus) needs it.
      * The relay's tick thread is realtime by now (it switches before its
      * ready byte), so a kernel with CONFIG_RT_GROUP_SCHED refuses this
      * write (EINVAL: a realtime task outside the root cgroup). The
      * firmware's activity overlay keeps that option off; a kernel that has
      * it cannot run the relay as designed, so the start is refused.
      */
-    if (write_at(monitor_cg, "cgroup.subtree_control", "+cpu") < 0) {
+    if ((!want || monitor_listed(want, "cpu")) &&
+        write_at(monitor_cg, "cgroup.subtree_control", "+cpu") < 0) {
         printf("nanosandbox: cgroup controller cpu not enabled: %s%s\n", strerror(errno),
                errno == EINVAL ? " (a guest kernel with CONFIG_RT_GROUP_SCHED? "
                                  "it needs the firmware's activity overlay)"
