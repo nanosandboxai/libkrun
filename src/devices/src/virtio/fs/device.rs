@@ -74,6 +74,10 @@ impl Fs {
         let avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
 
         let audit_tag = fs_id.clone();
+        // The guest's root file system (`krun_set_root`): what a server that cannot chown keeps
+        // no owner for is root's there (see `passthrough::Config::root_owned`).
+        #[cfg(target_os = "linux")]
+        let root_owned = fs_id == "/dev/root";
         let tag = fs_id.into_bytes();
         let mut config = VirtioFsConfig::default();
         config.tag[..tag.len()].copy_from_slice(tag.as_slice());
@@ -91,6 +95,8 @@ impl Fs {
             root_dir,
             semantics,
             attr_timeout,
+            #[cfg(target_os = "linux")]
+            root_owned,
             ..Default::default()
         });
 

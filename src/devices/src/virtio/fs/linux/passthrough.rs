@@ -308,19 +308,26 @@ fn statx(f: &File) -> io::Result<(libc::stat64, u64)> {
 /// for the files of an image. Not for symlinks: Linux keeps no `user.*` attributes on them.
 const OVERRIDE_KEY: &[u8] = b"user.containers.override_stat\0";
 
-/// The parts of an override value; a part that is `x`, missing or malformed is `None`.
-fn parse_override(buf: &[u8]) -> (Option<u32>, Option<u32>, Option<u32>) {
+/// The guest's owner, group and mode as an override keeps them; `None`: not kept.
+type Override = (Option<u32>, Option<u32>, Option<u32>);
+
+/// The parts of an override value, `None` for a part that is `x` or missing. A value that is
+/// no override at all (a part that is neither `x` nor a number, more than three parts) is
+/// `None`: the server does not guess what such a value says about the owner.
+fn parse_override(buf: &[u8]) -> Option<Override> {
+    let buf = buf.strip_suffix(b"\0").unwrap_or(buf);
     let mut items = buf.split(|c| *c == b':');
-    let mut part = |radix| {
-        items
-            .next()
-            .and_then(|v| std::str::from_utf8(v).ok())
-            .and_then(|v| u32::from_str_radix(v.trim_end_matches('\0'), radix).ok())
+    let mut part = |radix| -> Option<Option<u32>> {
+        match items.next() {
+            None | Some(b"x") => Some(None),
+            Some(v) => std::str::from_utf8(v)
+                .ok()
+                .and_then(|v| u32::from_str_radix(v, radix).ok())
+                .map(Some),
+        }
     };
-    let uid = part(10);
-    let gid = part(10);
-    let mode = part(8);
-    (uid, gid, mode)
+    let o = (part(10)?, part(10)?, part(8)?);
+    items.next().is_none().then_some(o)
 }
 
 /// An override value of `parse_override`'s form.
@@ -332,7 +339,7 @@ fn format_override(uid: Option<u32>, gid: Option<u32>, mode: Option<u32>) -> Str
 
 /// `st` as the guest sees it under an override: the owner and group it names, and its mode
 /// (permission bits, or the whole mode when it carries a file type).
-fn apply_override(st: &mut libc::stat64, o: (Option<u32>, Option<u32>, Option<u32>)) {
+fn apply_override(st: &mut libc::stat64, o: Override) {
     if let Some(uid) = o.0 {
         st.st_uid = uid;
     }
@@ -348,35 +355,41 @@ fn apply_override(st: &mut libc::stat64, o: (Option<u32>, Option<u32>, Option<u3
     }
 }
 
-/// The `/proc/self/fd` path of `fd`: the extended attribute calls follow it to the file itself,
-/// which works for the `O_PATH` descriptors the server keeps.
-fn fd_path(fd: RawFd) -> CString {
-    CString::new(format!("/proc/self/fd/{fd}")).expect("no NUL in a number")
-}
-
-/// The override of the file open as `fd` (not a symlink), if it has one.
-fn read_override(fd: RawFd) -> Option<(Option<u32>, Option<u32>, Option<u32>)> {
+/// The override of the file or folder open as `f` (not `O_PATH`): `None` when it has none.
+/// Only "no such attribute" means none (and "no `user.*` attributes here", for a file system
+/// mounted below the share that keeps none); any other failure, and a value that is no
+/// override, is an error, so that the guest is never shown the host's owner by mistake.
+fn read_override(f: &File) -> io::Result<Option<Override>> {
     let mut buf = [0u8; 64];
-    let path = fd_path(fd);
     // Safe because this only writes into `buf`, at most its length.
     let n = unsafe {
-        libc::getxattr(
-            path.as_ptr(),
+        libc::fgetxattr(
+            f.as_raw_fd(),
             OVERRIDE_KEY.as_ptr() as *const libc::c_char,
             buf.as_mut_ptr() as *mut libc::c_void,
             buf.len(),
         )
     };
-    (n >= 0).then(|| parse_override(&buf[..n as usize]))
+    if n >= 0 {
+        return parse_override(&buf[..n as usize])
+            .map(Some)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO));
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENODATA) | Some(libc::ENOTSUP) => Ok(None),
+        // Longer than any override.
+        Some(libc::ERANGE) => Err(io::Error::from_raw_os_error(libc::EIO)),
+        _ => Err(e),
+    }
 }
 
-/// Write the override of the file open as `fd` (not a symlink).
-fn write_override(fd: RawFd, value: &str) -> io::Result<()> {
-    let path = fd_path(fd);
+/// Write the override of the file or folder open as `f` (not `O_PATH`).
+fn write_override(f: &File, value: &str) -> io::Result<()> {
     // Safe because this only reads `value` and we check the return value.
     let res = unsafe {
-        libc::setxattr(
-            path.as_ptr(),
+        libc::fsetxattr(
+            f.as_raw_fd(),
             OVERRIDE_KEY.as_ptr() as *const libc::c_char,
             value.as_ptr() as *const libc::c_void,
             value.len(),
@@ -390,19 +403,107 @@ fn write_override(fd: RawFd, value: &str) -> io::Result<()> {
     }
 }
 
-/// The host permission bits of a file whose guest mode is `mode` when the guest's mode is kept
-/// in its override: the server's own access as the owner added (read and write, and search
-/// for a folder), as the macOS server keeps them. The guest's kernel checks the guest's mode
-/// (virtiofs mounts with `default_permissions`); the host's bits only have to let the server
-/// do what the guest was allowed (overlayfs makes its work folder with mode 0, for one).
-fn host_bits(mode: u32, dir: bool) -> u32 {
-    (mode & 0o7777) | if dir { 0o700 } else { 0o600 }
+/// Remove the override of the file or folder open as `f` (not `O_PATH`), if it has one.
+fn remove_override(f: &File) -> io::Result<()> {
+    // Safe because this doesn't modify any memory and we check the return value.
+    let res =
+        unsafe { libc::fremovexattr(f.as_raw_fd(), OVERRIDE_KEY.as_ptr() as *const libc::c_char) };
+    if res == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENODATA) => Ok(()),
+        _ => Err(e),
+    }
+}
+
+/// The host mode of a regular file or folder whose guest mode is `mode` (permission bits)
+/// when the guest's mode is kept in its override: the server's own access as the owner (read
+/// and write, and search for a folder), as the macOS server keeps them. The guest's kernel
+/// checks the guest's mode (virtiofs mounts with `default_permissions`); the host's bits only
+/// have to let the server do what the guest was allowed (overlayfs makes its work folder with
+/// mode 0, for one). setuid, setgid and sticky bits never reach the host: a setuid binary of
+/// the guest's root is no setuid binary of the host user. On a share that is the guest's root
+/// file system (`strict`) that is all the host gets; any other share (a project folder the
+/// host user works in too) also gets the guest's read, write and search bits.
+fn host_bits(mode: u32, dir: bool, strict: bool) -> u32 {
+    let owner = if dir { 0o700 } else { 0o600 };
+    if strict {
+        owner
+    } else {
+        (mode & 0o777) | owner
+    }
 }
 
 /// Whether a stat of this type can carry an override.
 fn can_override(mode: u32) -> bool {
     matches!(mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
 }
+
+/// The mode a write, a truncation or a chown by someone without `CAP_FSETID` leaves: no setuid
+/// bit, and no setgid bit where the group may execute (as Linux's `should_remove_suid`).
+fn killed_suidgid(mode: u32) -> u32 {
+    let mut mode = mode & !libc::S_ISUID;
+    if mode & (libc::S_ISGID | libc::S_IXGRP) == libc::S_ISGID | libc::S_IXGRP {
+        mode &= !libc::S_ISGID;
+    }
+    mode
+}
+
+/// When the file open as `O_PATH` descriptor `f` was made, where the host file system says:
+/// with the inode number, it tells a file from a later one that reuses the number.
+fn birth(f: &File) -> Option<(i64, u32)> {
+    let mut stx = MaybeUninit::<libc::statx>::zeroed();
+    // Safe because this is a constant value and a valid C string.
+    let pathname = unsafe { CStr::from_bytes_with_nul_unchecked(EMPTY_CSTR) };
+    // Safe because the kernel will only write data in `stx` and we check the return value.
+    let res = unsafe {
+        libc::statx(
+            f.as_raw_fd(),
+            pathname.as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_BTIME,
+            stx.as_mut_ptr(),
+        )
+    };
+    if res < 0 {
+        return None;
+    }
+    // Safe because the kernel guarantees that the struct is now fully initialized.
+    let stx = unsafe { stx.assume_init() };
+    (stx.stx_mask & libc::STATX_BTIME != 0).then_some((stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec))
+}
+
+/// The stat of `name` in `parent`, not following a symlink.
+fn lstat_at(parent: &InodeData, name: &CStr) -> Option<libc::stat64> {
+    let mut st = MaybeUninit::<libc::stat64>::zeroed();
+    // Safe because the kernel only writes to `st`, and we check the return value.
+    let res = unsafe {
+        libc::fstatat64(
+            parent.file.as_raw_fd(),
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    // Safe because the kernel guarantees that the struct is now fully initialized.
+    (res == 0).then(|| unsafe { st.assume_init() })
+}
+
+/// The guest's owner of a symlink, fifo, socket or device node, which keeps no override
+/// (see `PassthroughFs::link_owners`).
+struct LinkOwner {
+    uid: u32,
+    gid: u32,
+    /// `birth` of the file the record is for.
+    born: Option<(i64, u32)>,
+    _room: Charge,
+}
+
+/// What a record in `link_owners` takes, for the budget: the record and its key, and the
+/// share of a tree node.
+const LINK_OWNER: usize = size_of::<LinkOwner>() + 16 + 32;
 
 /// Where a server that cannot set `trusted.*` attributes (an unprivileged host user) keeps
 /// the guest's: under `user.virtiofs.`, as virtiofsd's `--xattrmap` does. overlayfs, Docker's
@@ -425,17 +526,22 @@ fn host_xattr_name(name: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// A host `listxattr` list (NUL-terminated names) as the guest sees it: mapped names back
-/// under their own, the override and any other `user.virtiofs.` name left out.
-fn guest_xattr_list(list: &[u8]) -> Vec<u8> {
+/// under their own, the override and any other `user.virtiofs.` name left out. `trusted`:
+/// whether the caller may see `trusted.*` names, as a local file system lists them only to
+/// a caller with `CAP_SYS_ADMIN` (the guest's FUSE client passes the list on unfiltered).
+fn guest_xattr_list(list: &[u8], trusted: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(list.len());
     for n in list.split_inclusive(|c| *c == 0) {
         if n == OVERRIDE_KEY {
             continue;
         }
         if let Some(rest) = n.strip_prefix(MAPPED_PREFIX) {
-            if rest.starts_with(b"trusted.") {
+            if trusted && rest.starts_with(b"trusted.") {
                 out.extend_from_slice(rest);
             }
+            continue;
+        }
+        if !trusted && n.starts_with(b"trusted.") {
             continue;
         }
         out.extend_from_slice(n);
@@ -609,6 +715,17 @@ pub struct Config {
     /// The permission semantics to be emulated. See the documentation for `PermissionSemantics` for
     /// more details.
     pub semantics: PermissionSemantics,
+
+    /// Whether the share is the guest's root file system. It matters only to a server that
+    /// cannot chown (an unprivileged host user, see `PassthroughFs::virtual_owner`): an entry
+    /// the server keeps no guest owner for (no override, or one that keeps no owner) is
+    /// reported as root's (0:0) and not as the host user's, which can be the uid of the
+    /// guest's workload; host modes give the server owner access only (see `host_bits`); and
+    /// a host file system without `user.*` attributes is refused rather than served with the
+    /// host's owners. On any other share such an entry keeps the host's owner.
+    ///
+    /// The default is `false`.
+    pub root_owned: bool,
 }
 
 impl Default for Config {
@@ -624,6 +741,7 @@ impl Default for Config {
             export_fsid: 0,
             export_table: None,
             semantics: PermissionSemantics::LinuxComplete,
+            root_owned: false,
         }
     }
 }
@@ -671,10 +789,16 @@ pub struct PassthroughFs {
     my_gid: Option<libc::gid_t>,
     cap_fowner: bool,
 
+    /// Whether the guest's ownership is kept in overrides (see `virtual_owner`); set by
+    /// `init`.
+    virtual_owner: AtomicBool,
+
     /// The guest's owner and group of symlinks, fifos, sockets and device nodes, by (device,
     /// inode), when the server cannot chown (`virtual_owner`): Linux keeps no `user.*` xattr
-    /// on them, so these live only as long as the server.
-    link_owners: RwLock<BTreeMap<(u64, u64), (u32, u32)>>,
+    /// on them, so these live only as long as the server; then such a file shows the share's
+    /// fallback owner (see `Config::root_owned`). A record goes with the file's last name,
+    /// and one for an earlier file of the same inode number is not used (`LinkOwner::born`).
+    link_owners: RwLock<BTreeMap<(u64, u64), LinkOwner>>,
 
     cfg: Config,
 }
@@ -750,6 +874,7 @@ impl PassthroughFs {
             my_uid,
             my_gid,
             cap_fowner,
+            virtual_owner: AtomicBool::new(false),
             link_owners: RwLock::new(BTreeMap::new()),
             cfg,
         })
@@ -1037,7 +1162,7 @@ impl PassthroughFs {
         let f = unsafe { File::from_raw_fd(fd) };
 
         let (mut st, mnt_id) = statx(&f)?;
-        self.guest_stat(&f, &mut st);
+        self.guest_stat(&f, &mut st)?;
 
         let mut attr_flags: u32 = 0;
 
@@ -1356,6 +1481,10 @@ impl PassthroughFs {
 
         let changed = self.check_stale(ctx, inode, flags as i32 & libc::O_TRUNC == 0)?;
 
+        if kill_priv && flags as i32 & libc::O_TRUNC != 0 && self.virtual_owner() {
+            let data = self.inode_or_open(inode)?;
+            self.kill_suidgid(&data.file)?;
+        }
         let (file, append_only) = {
             let _killpriv_guard = if kill_priv {
                 drop_effective_cap(Capability::CAP_FSETID)?
@@ -1445,7 +1574,7 @@ impl PassthroughFs {
         let data = self.inode_or_open(inode)?;
 
         let mut st = stat(&data.file)?;
-        self.guest_stat(&data.file, &mut st);
+        self.guest_stat(&data.file, &mut st)?;
         data.told.back(ctx.pid as u32);
         self.told(&ctx, &data, version(&st));
 
@@ -1454,10 +1583,12 @@ impl PassthroughFs {
 
     fn do_unlink(&self, parent: Inode, name: &CStr, flags: libc::c_int) -> io::Result<()> {
         let data = self.shared_inode(parent)?;
+        let last = self.last_link(&data, name);
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::unlinkat(data.file.as_raw_fd(), name.as_ptr(), flags) };
         if res == 0 {
+            self.drop_link_owner(last);
             self.forget_name(parent, name);
             Ok(())
         } else {
@@ -1466,9 +1597,10 @@ impl PassthroughFs {
     }
 
     /// Whether the guest's ownership is kept in overrides: the server cannot change a host
-    /// file's owner (no `CAP_SETUID`, so no `CAP_CHOWN` either in practice).
+    /// file's owner (no `CAP_SETUID`, so no `CAP_CHOWN` either in practice), and the share
+    /// keeps `user.*` attributes (see `init`).
     fn virtual_owner(&self) -> bool {
-        self.my_uid.is_some()
+        self.virtual_owner.load(Ordering::Relaxed)
     }
 
     /// The host name of guest attribute `name` (mapped only when `virtual_owner`); `refuse`
@@ -1481,100 +1613,348 @@ impl PassthroughFs {
         CString::new(host).map_err(|_| einval())
     }
 
-    /// `st` of `file` as the guest sees it.
-    fn guest_stat(&self, file: &File, st: &mut libc::stat64) {
-        if !self.virtual_owner() {
-            return;
-        }
-        if can_override(st.st_mode) {
-            if let Some(o) = read_override(file.as_raw_fd()) {
-                apply_override(st, o);
-            }
-        } else {
-            let key = (st.st_dev, st.st_ino);
-            if let Some((u, g)) = self.link_owners.read().unwrap().get(&key) {
-                st.st_uid = *u;
-                st.st_gid = *g;
-            }
-        }
-    }
-
-    /// Note the guest's owner of a file that keeps no override (see `link_owners`).
-    fn own_link(&self, st: &libc::stat64, uid: u32, gid: u32) {
-        let key = (st.st_dev, st.st_ino);
-        let mut m = self.link_owners.write().unwrap();
-        let (ou, og) = m.get(&key).copied().unwrap_or((st.st_uid, st.st_gid));
-        let uid = if uid == u32::MAX { ou } else { uid };
-        let gid = if gid == u32::MAX { og } else { gid };
-        m.insert(key, (uid, gid));
-    }
-
-    /// Record a new file's owner (the guest's caller), and its guest mode where the host's
-    /// differs (see `host_bits`), in its override.
-    fn own_new(
-        &self,
-        ctx: &Context,
-        parent: &InodeData,
-        name: &CStr,
-        mode: Option<u32>,
-    ) -> io::Result<()> {
-        if !self.virtual_owner() {
-            return Ok(());
-        }
+    /// A descriptor of the regular file or folder open as `O_PATH` descriptor `file` that the
+    /// extended attribute calls take (they refuse `O_PATH` ones): opened again, read-only,
+    /// through `proc_self_fd`, which the server holds even where it has no `/proc`.
+    fn xattr_fd(&self, file: &File) -> io::Result<File> {
+        let name = CString::new(file.as_raw_fd().to_string()).map_err(|_| einval())?;
         // Safe because this doesn't modify any memory and we check the return value.
         let fd = unsafe {
             libc::openat(
-                parent.file.as_raw_fd(),
+                self.proc_self_fd.as_raw_fd(),
                 name.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         // Safe because we just opened this fd.
-        let f = unsafe { File::from_raw_fd(fd) };
-        let st = stat(&f)?;
-        if !can_override(st.st_mode) {
-            self.own_link(&st, ctx.uid, ctx.gid);
-            return Ok(());
-        }
-        let mode = mode.filter(|m| m & 0o7777 != st.st_mode & 0o7777);
-        write_override(fd, &format_override(Some(ctx.uid), Some(ctx.gid), mode))
+        Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    /// chown for the guest when the server cannot: the override's owner and group.
+    /// Whether the share keeps `user.*` attributes: asked of its root folder `root`. Only "not
+    /// supported" says no; the server that cannot read its root's attributes finds out at the
+    /// first entry.
+    fn keeps_user_xattrs(&self, root: &File) -> bool {
+        let Ok(f) = self.xattr_fd(root) else {
+            return true;
+        };
+        // Safe because this writes no memory (size 0) and we check the return value.
+        let res = unsafe {
+            libc::fgetxattr(
+                f.as_raw_fd(),
+                OVERRIDE_KEY.as_ptr() as *const libc::c_char,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        res >= 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ENOTSUP)
+    }
+
+    /// The share's owner of an entry it keeps no guest owner for (see `Config::root_owned`).
+    fn fallback_owner(&self, st: &mut libc::stat64) {
+        if self.cfg.root_owned {
+            st.st_uid = 0;
+            st.st_gid = 0;
+        }
+    }
+
+    /// `st` of `file` as the guest sees it. What the server keeps no guest owner for has the
+    /// share's fallback owner; an override that cannot be read is an error, not the host's
+    /// owner.
+    fn guest_stat(&self, file: &File, st: &mut libc::stat64) -> io::Result<()> {
+        if !self.virtual_owner() {
+            return Ok(());
+        }
+        if !can_override(st.st_mode) {
+            let key = (st.st_dev, st.st_ino);
+            let record = self
+                .link_owners
+                .read()
+                .unwrap()
+                .get(&key)
+                .map(|r| (r.uid, r.gid, r.born));
+            match record {
+                Some((uid, gid, born)) if born == birth(file) => {
+                    st.st_uid = uid;
+                    st.st_gid = gid;
+                }
+                // An earlier file's, which the host removed: it is nobody's now.
+                Some((_, _, born)) => {
+                    let mut m = self.link_owners.write().unwrap();
+                    if m.get(&key).is_some_and(|r| r.born == born) {
+                        m.remove(&key);
+                    }
+                    self.fallback_owner(st);
+                }
+                None => self.fallback_owner(st),
+            }
+            return Ok(());
+        }
+        let o = match self.xattr_fd(file) {
+            Ok(f) => read_override(&f)?,
+            // The server may not read the file (a host file of another user, or one without
+            // its owner's read bit), nor so its override: the share's fallback owner.
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => None,
+            Err(e) => return Err(e),
+        };
+        self.fallback_owner(st);
+        if let Some(o) = o {
+            apply_override(st, o);
+        }
+        Ok(())
+    }
+
+    /// `file`'s stat as the guest sees it now.
+    fn guest_now(&self, file: &File) -> io::Result<libc::stat64> {
+        let mut st = stat(file)?;
+        self.guest_stat(file, &mut st)?;
+        Ok(st)
+    }
+
+    /// Keep `uid`, `gid` and `mode` (its permission bits) as the guest's in the override of
+    /// the regular file or folder open as `f` (not `O_PATH`), whose host stat is `host`: the
+    /// owner and group always, the mode where it is not the host's.
+    fn write_guest(
+        &self,
+        f: &File,
+        host: &libc::stat64,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> io::Result<()> {
+        let mode = mode & 0o7777;
+        let keep = (mode != host.st_mode & 0o7777).then_some(mode);
+        write_override(f, &format_override(Some(uid), Some(gid), keep))
+    }
+
+    /// Note the guest's owner of a file that keeps no override (see `link_owners`); `u32::MAX`
+    /// keeps the owner or group the guest sees now.
+    fn own_link(&self, file: &File, st: &libc::stat64, uid: u32, gid: u32) -> io::Result<()> {
+        let mut now = *st;
+        self.guest_stat(file, &mut now)?;
+        let uid = if uid == u32::MAX { now.st_uid } else { uid };
+        let gid = if gid == u32::MAX { now.st_gid } else { gid };
+        let born = birth(file);
+        let mut m = self.link_owners.write().unwrap();
+        match m.entry((st.st_dev, st.st_ino)) {
+            btree_map::Entry::Occupied(mut r) => {
+                let r = r.get_mut();
+                (r.uid, r.gid, r.born) = (uid, gid, born);
+            }
+            btree_map::Entry::Vacant(v) => {
+                let room = self.budget.take(LINK_OWNER)?;
+                v.insert(LinkOwner {
+                    uid,
+                    gid,
+                    born,
+                    _room: room,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Before `name` in `parent` goes (unlink, rmdir, or a rename onto it): the key of the
+    /// record of a file that keeps no override and has no other name, to drop once the name
+    /// is gone.
+    fn last_link(&self, parent: &InodeData, name: &CStr) -> Option<(u64, u64)> {
+        if !self.virtual_owner() {
+            return None;
+        }
+        let st = lstat_at(parent, name)?;
+        (!can_override(st.st_mode) && st.st_nlink <= 1).then_some((st.st_dev, st.st_ino))
+    }
+
+    /// The name of `last_link` is gone: so is its record.
+    fn drop_link_owner(&self, key: Option<(u64, u64)>) {
+        if let Some(key) = key {
+            self.link_owners.write().unwrap().remove(&key);
+        }
+    }
+
+    /// Record a new entry's guest owner and mode (`mode`: its type and the guest's permission
+    /// bits): the guest's caller, with the group of a folder whose guest mode has the setgid
+    /// bit, which a new folder also gets (as Linux does). `file`: the new file itself, open
+    /// (create); else the entry is opened by its name. When this fails, the entry is removed
+    /// again, and the guest gets the error.
+    fn own_new(
+        &self,
+        ctx: &Context,
+        parent: &InodeData,
+        name: &CStr,
+        mode: u32,
+        file: Option<&File>,
+    ) -> io::Result<()> {
+        if !self.virtual_owner() {
+            return Ok(());
+        }
+        let opened;
+        let f = match file {
+            Some(f) => f,
+            None => {
+                // Safe because this doesn't modify any memory and we check the return value.
+                let fd = unsafe {
+                    libc::openat(
+                        parent.file.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Safe because we just opened this fd.
+                opened = unsafe { File::from_raw_fd(fd) };
+                &opened
+            }
+        };
+        let st = stat(f)?;
+        // What has the name is what was just made: of its type, and the server's.
+        if st.st_mode & libc::S_IFMT != mode & libc::S_IFMT || Some(st.st_uid) != self.my_uid {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        let done = self.guest_now(&parent.file).and_then(|up| {
+            let (gid, mode) = if up.st_mode & libc::S_ISGID != 0 {
+                let dir = mode & libc::S_IFMT == libc::S_IFDIR;
+                (up.st_gid, if dir { mode | libc::S_ISGID } else { mode })
+            } else {
+                (ctx.gid, mode)
+            };
+            if !can_override(st.st_mode) {
+                self.own_link(f, &st, ctx.uid, gid)
+            } else if file.is_some() {
+                self.write_guest(f, &st, ctx.uid, gid, mode)
+            } else {
+                self.write_guest(&self.xattr_fd(f)?, &st, ctx.uid, gid, mode)
+            }
+        });
+        if done.is_err() {
+            self.undo_new(parent, name, &st);
+        }
+        done
+    }
+
+    /// Remove `name` in `parent` again, if it is still the entry `made` that was just made
+    /// there: without its guest owner it would be the host user's.
+    fn undo_new(&self, parent: &InodeData, name: &CStr, made: &libc::stat64) {
+        let Some(st) = lstat_at(parent, name) else {
+            return;
+        };
+        if (st.st_dev, st.st_ino) != (made.st_dev, made.st_ino) {
+            return;
+        }
+        let flags = if made.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            libc::AT_REMOVEDIR
+        } else {
+            0
+        };
+        // Safe because this doesn't modify any memory. Nothing more to do if it fails.
+        unsafe { libc::unlinkat(parent.file.as_raw_fd(), name.as_ptr(), flags) };
+        self.drop_link_owner(Some((st.st_dev, st.st_ino)));
+    }
+
+    /// chown for the guest when the server cannot: the override's owner and group, or the
+    /// record of a file that keeps no override. `u32::MAX` keeps the one it has.
     fn chown_virtual(&self, file: &File, uid: u32, gid: u32) -> io::Result<()> {
         let st = stat(file)?;
         if !can_override(st.st_mode) {
-            self.own_link(&st, uid, gid);
-            return Ok(());
+            return self.own_link(file, &st, uid, gid);
         }
-        let (ou, og, om) = read_override(file.as_raw_fd()).unwrap_or((None, None, None));
-        let uid = if uid == u32::MAX { ou } else { Some(uid) };
-        let gid = if gid == u32::MAX { og } else { Some(gid) };
-        write_override(file.as_raw_fd(), &format_override(uid, gid, om))
+        let mut now = st;
+        self.guest_stat(file, &mut now)?;
+        let uid = if uid == u32::MAX { now.st_uid } else { uid };
+        let gid = if gid == u32::MAX { now.st_gid } else { gid };
+        self.write_guest(&self.xattr_fd(file)?, &st, uid, gid, now.st_mode)
     }
 
-    /// chmod for the guest: the host gets `host_bits` of the new mode, the override the mode
-    /// itself where the two differ.
+    /// chmod for the guest of a regular file or folder: the override gets the mode, the host
+    /// `host_bits` of it. The override is written first, as it is what the guest sees, and put
+    /// back as it was when the host's chmod fails.
     fn chmod_virtual(&self, file: &File, mode: u32) -> io::Result<()> {
         let st = stat(file)?;
-        if !can_override(st.st_mode) {
-            return Ok(());
-        }
-        let host = host_bits(mode, st.st_mode & libc::S_IFMT == libc::S_IFDIR);
-        let path = fd_path(file.as_raw_fd());
+        let mut now = st;
+        self.guest_stat(file, &mut now)?;
+        let dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+        let host = host_bits(mode, dir, self.cfg.root_owned);
+        let f = self.xattr_fd(file)?;
+        let before = read_override(&f)?;
+        let mut after = st;
+        after.st_mode = (st.st_mode & libc::S_IFMT) | host;
+        self.write_guest(&f, &after, now.st_uid, now.st_gid, mode)?;
         // Safe because this doesn't modify any memory and we check the return value.
-        if unsafe { libc::chmod(path.as_ptr(), host) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let (u, g, _) = read_override(file.as_raw_fd()).unwrap_or((None, None, None));
-        let keep = (mode & 0o7777 != host).then_some(mode & 0o7777);
-        if keep.is_some() || u.is_some() || g.is_some() {
-            write_override(file.as_raw_fd(), &format_override(u, g, keep))?;
+        if st.st_mode & 0o7777 != host && unsafe { libc::fchmod(f.as_raw_fd(), host) } < 0 {
+            let e = io::Error::last_os_error();
+            let _ = match before {
+                Some(o) => write_override(&f, &format_override(o.0, o.1, o.2)),
+                None => remove_override(&f),
+            };
+            return Err(e);
         }
         Ok(())
+    }
+
+    /// A write, a truncation or a chown by a caller without `CAP_FSETID` (the guest's kernel
+    /// says so) takes the setuid and setgid bits off a regular file. The host's kernel does
+    /// that for the host's mode; the guest's is in the override.
+    fn kill_suidgid(&self, file: &File) -> io::Result<()> {
+        if !self.virtual_owner() {
+            return Ok(());
+        }
+        let st = stat(file)?;
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Ok(());
+        }
+        let mut now = st;
+        self.guest_stat(file, &mut now)?;
+        let mode = killed_suidgid(now.st_mode & 0o7777);
+        if mode == now.st_mode & 0o7777 {
+            return Ok(());
+        }
+        self.write_guest(&self.xattr_fd(file)?, &st, now.st_uid, now.st_gid, mode)
+    }
+
+    /// `create`'s open when the server keeps the guest's owners (`flags`: the guest's, `mode`:
+    /// the new file's guest permission bits). A new file gets the caller as its owner. A file
+    /// that has the name already (made on the host, or through another share, after the
+    /// guest's kernel last looked) is opened as it is, its owner and mode unchanged, unless the
+    /// guest asked for `O_EXCL`.
+    fn create_virtual(
+        &self,
+        ctx: &Context,
+        parent: &InodeData,
+        name: &CStr,
+        flags: i32,
+        mode: u32,
+        kill_priv: bool,
+    ) -> io::Result<(File, bool)> {
+        let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        let host = host_bits(mode, false, self.cfg.root_owned);
+        let dir = parent.file.as_raw_fd();
+        let mut last = io::Error::from_raw_os_error(libc::ENOENT);
+        // The name can come and go on the host in between: a few tries.
+        for _ in 0..4 {
+            match open_file(dir, name, flags | libc::O_CREAT | libc::O_EXCL, host) {
+                Ok((file, append_only)) => {
+                    self.own_new(ctx, parent, name, libc::S_IFREG | mode, Some(&file))?;
+                    return Ok((file, append_only));
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) && flags & libc::O_EXCL == 0 => {}
+                Err(e) => return Err(e),
+            }
+            match open_file(dir, name, flags & !libc::O_CREAT, 0) {
+                Ok((file, append_only)) => {
+                    if kill_priv && flags & libc::O_TRUNC != 0 {
+                        self.kill_suidgid(&file)?;
+                    }
+                    return Ok((file, append_only));
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => last = e,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
     }
 
     fn set_creds(
@@ -1582,6 +1962,12 @@ impl PassthroughFs {
         uid: libc::uid_t,
         gid: libc::gid_t,
     ) -> io::Result<(Option<ScopedUid>, Option<ScopedGid>)> {
+        // The server makes the entry as itself for any guest caller, and `own_new` records the
+        // caller as its owner. The guest's kernel has checked the caller's permission (virtiofs
+        // mounts with `default_permissions`); the server switches to no other host uid either way.
+        if self.virtual_owner() {
+            return Ok((None, None));
+        }
         // Change the gid first, since once we change the uid we lose the capability to change the gid.
         let scoped_gid = if gid == 0 || self.my_gid == Some(gid) {
             // Always allow "root" accesses even if we don't have root powers.
@@ -1683,6 +2069,29 @@ impl FileSystem for PassthroughFs {
         let f = unsafe { File::from_raw_fd(fd) };
 
         let (st, mnt_id) = statx(&f)?;
+
+        // A server that cannot chown keeps the guest's owners in `user.*` attributes, if the
+        // host file system has them. The guest's root file system is not served without: its
+        // files would be the host user's, which can be the uid of the guest's workload. Any
+        // other share is served as before, with the host's owners.
+        if self.my_uid.is_some() {
+            if self.keeps_user_xattrs(&f) {
+                self.virtual_owner.store(true, Ordering::Relaxed);
+            } else if self.cfg.root_owned {
+                error!(
+                    "virtio-fs: {} keeps no user.* extended attributes, where a server that \
+                     cannot chown keeps the guest's owners: not served",
+                    self.cfg.root_dir
+                );
+                return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+            } else {
+                warn!(
+                    "virtio-fs: {} keeps no user.* extended attributes: served with the \
+                     host's owners",
+                    self.cfg.root_dir
+                );
+            }
+        }
 
         // Safe because this doesn't modify any memory and there is no need to check the return
         // value because this system call always succeeds. We need to clear the umask here because
@@ -1829,16 +2238,16 @@ impl FileSystem for PassthroughFs {
         let (_uid, _gid) = self.set_creds(ctx.uid, ctx.gid)?;
         let data = self.shared_inode(parent)?;
 
-        // Safe because this doesn't modify any memory and we check the return value.
         let guest_mode = mode & !umask;
         let host_mode = if self.virtual_owner() {
-            host_bits(guest_mode, true)
+            host_bits(guest_mode, true, self.cfg.root_owned)
         } else {
             guest_mode
         };
+        // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::mkdirat(data.file.as_raw_fd(), name.as_ptr(), host_mode) };
         if res == 0 {
-            self.own_new(&ctx, &data, name, Some(guest_mode))?;
+            self.own_new(&ctx, &data, name, libc::S_IFDIR | guest_mode, None)?;
             self.entry(ctx, parent, name)
         } else {
             Err(io::Error::last_os_error())
@@ -1946,17 +2355,17 @@ impl FileSystem for PassthroughFs {
 
         let data = self.shared_inode(parent)?;
 
-        let (file, append_only) = open_file(
-            data.file.as_raw_fd(),
-            name,
-            flags as i32 | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            if self.virtual_owner() {
-                host_bits(mode & !(umask & 0o777), false)
-            } else {
-                mode & !(umask & 0o777)
-            },
-        )?;
-        self.own_new(&ctx, &data, name, Some(mode & !(umask & 0o777)))?;
+        let guest_mode = mode & !(umask & 0o777);
+        let (file, append_only) = if self.virtual_owner() {
+            self.create_virtual(&ctx, &data, name, flags as i32, guest_mode, kill_priv)?
+        } else {
+            open_file(
+                data.file.as_raw_fd(),
+                name,
+                flags as i32 | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                guest_mode,
+            )?
+        };
 
         let entry = self.entry(ctx, parent, name)?;
 
@@ -2044,6 +2453,11 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
+        if kill_priv && self.virtual_owner() {
+            let file = self.inodes.read().unwrap().get(&inode).cloned();
+            self.kill_suidgid(&file.ok_or_else(ebadf)?.file)?;
+        }
+
         let append = flags & libc::O_APPEND as u32 != 0 && !delayed_write;
         // The guest can map such a file shared and writable. What it changed there comes as
         // a delayed write: it is refused, and msync or fsync says so.
@@ -2109,7 +2523,12 @@ impl FileSystem for PassthroughFs {
             Data::ProcPath(pathname)
         };
 
-        if valid.contains(SetattrValid::MODE) && self.virtual_owner() {
+        // A fifo, socket or device node keeps its mode on the host, where the server, its
+        // owner, can change it.
+        if valid.contains(SetattrValid::MODE)
+            && self.virtual_owner()
+            && can_override(inode_data.kind)
+        {
             self.chmod_virtual(&inode_data.file, attr.st_mode)?;
         } else if valid.contains(SetattrValid::MODE) {
             // Safe because this doesn't modify any memory and we check the return value.
@@ -2186,6 +2605,12 @@ impl FileSystem for PassthroughFs {
             inode_data.told.truncated(attr.st_size);
         }
 
+        // The guest's kernel asks for it with a truncation or a chown by a caller without
+        // `CAP_FSETID`; the host's kernel does it only for the host's mode.
+        if valid.contains(SetattrValid::KILL_SUIDGID) {
+            self.kill_suidgid(&inode_data.file)?;
+        }
+
         if valid.intersects(SetattrValid::ATIME | SetattrValid::MTIME) {
             let mut tvs = [
                 libc::timespec {
@@ -2238,6 +2663,14 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<()> {
         let old_inode = self.shared_inode(olddir)?;
         let new_inode = self.shared_inode(newdir)?;
+        // What has the new name goes, unless the two swap, or both names are the file's.
+        let last = if flags & libc::RENAME_EXCHANGE == 0 {
+            let old = lstat_at(&old_inode, oldname).map(|st| (st.st_dev, st.st_ino));
+            self.last_link(&new_inode, newname)
+                .filter(|k| Some(*k) != old)
+        } else {
+            None
+        };
 
         // Safe because this doesn't modify any memory and we check the return value.
         // TODO: Switch to libc::renameat2 once https://github.com/rust-lang/libc/pull/1508 lands
@@ -2254,6 +2687,7 @@ impl FileSystem for PassthroughFs {
         };
         if res == 0 {
             // It happened; what follows is only what we know of the names.
+            self.drop_link_owner(last);
             self.forget_name(newdir, newname);
             let _ = self.renamed(ctx, (olddir, oldname), (newdir, newname));
             if flags & libc::RENAME_EXCHANGE != 0 {
@@ -2290,12 +2724,23 @@ impl FileSystem for PassthroughFs {
         let (_uid, _gid) = self.set_creds(ctx.uid, ctx.gid)?;
         let data = self.shared_inode(parent)?;
 
+        // A regular file gets the host mode of one that `create` makes.
+        let guest_mode = if kind == 0 {
+            libc::S_IFREG | (mode & !umask)
+        } else {
+            mode & !umask
+        };
+        let host_mode = if self.virtual_owner() && guest_mode & libc::S_IFMT == libc::S_IFREG {
+            libc::S_IFREG | host_bits(guest_mode, false, self.cfg.root_owned)
+        } else {
+            guest_mode
+        };
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe {
             libc::mknodat(
                 data.file.as_raw_fd(),
                 name.as_ptr(),
-                (mode & !umask) as libc::mode_t,
+                host_mode as libc::mode_t,
                 u64::from(rdev),
             )
         };
@@ -2303,7 +2748,7 @@ impl FileSystem for PassthroughFs {
         if res < 0 {
             Err(io::Error::last_os_error())
         } else {
-            self.own_new(&ctx, &data, name, None)?;
+            self.own_new(&ctx, &data, name, guest_mode, None)?;
             self.entry(ctx, parent, name)
         }
     }
@@ -2362,7 +2807,7 @@ impl FileSystem for PassthroughFs {
         let res =
             unsafe { libc::symlinkat(linkname.as_ptr(), data.file.as_raw_fd(), name.as_ptr()) };
         if res == 0 {
-            self.own_new(&ctx, &data, name, None)?;
+            self.own_new(&ctx, &data, name, libc::S_IFLNK | 0o777, None)?;
             self.entry(ctx, parent, name)
         } else {
             Err(io::Error::last_os_error())
@@ -2470,7 +2915,7 @@ impl FileSystem for PassthroughFs {
         let data = self.inode_or_open(inode)?;
 
         let mut st = stat(&data.file)?;
-        self.guest_stat(&data.file, &mut st);
+        self.guest_stat(&data.file, &mut st)?;
         let mode = mask as i32 & (libc::R_OK | libc::W_OK | libc::X_OK);
 
         if mode == libc::F_OK {
@@ -2530,8 +2975,18 @@ impl FileSystem for PassthroughFs {
         }
         // The server's own record of the guest's ownership is not the guest's to change, and
         // trusted.* is kept under user.virtiofs. when the server cannot set it.
+        let mapped = self.virtual_owner() && name.to_bytes().starts_with(b"trusted.");
         let name = self.host_xattr(name, libc::EPERM)?;
         let name = name.as_c_str();
+        // A mapped name is a `user.*` one on the host, which Linux keeps on regular files and
+        // folders only. "Not supported" is what overlayfs takes in its stride (it then works
+        // without), where the host's EPERM would fail its copy-up.
+        if mapped {
+            let kind = self.inodes.read().unwrap().get(&inode).map(|d| d.kind);
+            if !kind.is_some_and(can_override) {
+                return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+            }
+        }
 
         self.check_change(&ctx, inode, false, false)?;
 
@@ -2628,14 +3083,16 @@ impl FileSystem for PassthroughFs {
         }
     }
 
-    fn listxattr(&self, _ctx: Context, inode: Inode, size: u32) -> io::Result<ListxattrReply> {
+    fn listxattr(&self, ctx: Context, inode: Inode, size: u32) -> io::Result<ListxattrReply> {
         if !self.cfg.xattr {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
         }
-        // The whole list as the guest sees it (see `guest_xattr_list`).
+        // The whole list as the guest sees it (see `guest_xattr_list`), in a buffer as long as
+        // the longest list Linux has (`XATTR_LIST_MAX`).
+        const XATTR_LIST_MAX: u32 = 65536;
         let hide = self.virtual_owner();
         let want = size;
-        let size = if hide { u16::MAX as u32 } else { size };
+        let size = if hide { XATTR_LIST_MAX } else { size };
 
         let mut buf = vec![0; size as usize];
 
@@ -2667,7 +3124,7 @@ impl FileSystem for PassthroughFs {
 
         if hide {
             buf.resize(res as usize, 0);
-            let names = guest_xattr_list(&buf);
+            let names = guest_xattr_list(&buf, ctx.uid == 0);
             return if want == 0 {
                 Ok(ListxattrReply::Count(names.len() as u32))
             } else if names.len() > want as usize {
@@ -2690,8 +3147,16 @@ impl FileSystem for PassthroughFs {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
         }
 
+        let mapped = self.virtual_owner() && name.to_bytes().starts_with(b"trusted.");
         let name = self.host_xattr(name, libc::EPERM)?;
         let name = name.as_c_str();
+        // A mapped name cannot be on a file that keeps no `user.*` attributes (see `setxattr`).
+        if mapped {
+            let kind = self.inodes.read().unwrap().get(&inode).map(|d| d.kind);
+            if !kind.is_some_and(can_override) {
+                return Err(io::Error::from_raw_os_error(libc::ENODATA));
+            }
+        }
 
         // chown and the like do this first, in the same call.
         let more = name.to_bytes() == b"security.capability";
@@ -2990,31 +3455,70 @@ mod stale_tests;
 mod share_tests;
 
 #[cfg(test)]
+#[path = "override_tests.rs"]
+mod override_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn host_bits_give_the_server_owner_access_and_keep_the_rest() {
-        assert_eq!(host_bits(0, true), 0o700, "overlayfs' work folder");
-        assert_eq!(host_bits(0o444, false), 0o644);
-        assert_eq!(host_bits(0o4755, false), 0o4755);
-        assert_eq!(host_bits(libc::S_IFDIR | 0o555, true), 0o755);
+    fn host_bits_give_the_server_owner_access_and_no_special_bits() {
+        // The guest's root file system: the server's own access only, as on macOS.
+        assert_eq!(host_bits(0, true, true), 0o700, "overlayfs' work folder");
+        assert_eq!(host_bits(0o444, false, true), 0o600);
+        assert_eq!(host_bits(0o4755, false, true), 0o600);
+        assert_eq!(host_bits(0o1777, true, true), 0o700);
+        // Another share keeps the guest's permission bits for the host user, not its setuid,
+        // setgid or sticky bits.
+        assert_eq!(host_bits(0, true, false), 0o700);
+        assert_eq!(host_bits(0o444, false, false), 0o644);
+        assert_eq!(host_bits(0o4755, false, false), 0o755);
+        assert_eq!(host_bits(0o2775, true, false), 0o775);
+        assert_eq!(host_bits(libc::S_IFDIR | 0o555, true, false), 0o755);
     }
 
     #[test]
     fn override_values_round_trip() {
-        assert_eq!(parse_override(b"0:0:0644"), (Some(0), Some(0), Some(0o644)));
-        assert_eq!(parse_override(b"1000:x:x"), (Some(1000), None, None));
-        assert_eq!(parse_override(b"x:5"), (None, Some(5), None));
-        assert_eq!(parse_override(b"junk"), (None, None, None));
+        assert_eq!(
+            parse_override(b"0:0:0644"),
+            Some((Some(0), Some(0), Some(0o644)))
+        );
+        assert_eq!(parse_override(b"1000:x:x"), Some((Some(1000), None, None)));
+        assert_eq!(parse_override(b"x:5"), Some((None, Some(5), None)));
+        assert_eq!(
+            parse_override(b"7:8:0600\0"),
+            Some((Some(7), Some(8), Some(0o600)))
+        );
         // The runtime writes modes without the leading 0.
-        assert_eq!(parse_override(b"0:0:755"), (Some(0), Some(0), Some(0o755)));
+        assert_eq!(
+            parse_override(b"0:0:755"),
+            Some((Some(0), Some(0), Some(0o755)))
+        );
         for v in [
             (Some(0), Some(0), Some(0o4755)),
             (Some(7), None, None),
             (None, None, None),
         ] {
-            assert_eq!(parse_override(format_override(v.0, v.1, v.2).as_bytes()), v);
+            assert_eq!(
+                parse_override(format_override(v.0, v.1, v.2).as_bytes()),
+                Some(v)
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_no_override_is_not_read_as_one() {
+        for v in [
+            &b"junk"[..],
+            b"0:0:0644:1",
+            b"0:-1:0644",
+            b"0:0:0999",
+            b" 0:0:0644",
+            b"0:0:0644\n",
+            b"99999999999:0:0644",
+        ] {
+            assert_eq!(parse_override(v), None, "{}", String::from_utf8_lossy(v));
         }
     }
 
@@ -3035,16 +3539,38 @@ mod tests {
     }
 
     #[test]
+    fn a_write_by_another_takes_the_setuid_bit_and_an_executable_setgid_bit() {
+        assert_eq!(killed_suidgid(0o4755), 0o755);
+        assert_eq!(killed_suidgid(0o2755), 0o755);
+        assert_eq!(killed_suidgid(0o6755), 0o755);
+        // Mandatory-locking style setgid without group execute stays, as on Linux.
+        assert_eq!(killed_suidgid(0o2745), 0o2745);
+        assert_eq!(killed_suidgid(0o1777), 0o1777);
+    }
+
+    #[test]
     fn the_override_is_left_out_of_a_listing_and_trusted_names_come_back() {
         let mut list = b"user.a\0".to_vec();
         list.extend_from_slice(OVERRIDE_KEY);
         list.extend_from_slice(b"security.capability\0user.virtiofs.trusted.overlay.opaque\0");
         list.extend_from_slice(b"user.virtiofs.other\0");
         assert_eq!(
-            guest_xattr_list(&list),
+            guest_xattr_list(&list, true),
             b"user.a\0security.capability\0trusted.overlay.opaque\0"
         );
-        assert_eq!(guest_xattr_list(OVERRIDE_KEY), b"");
+        assert_eq!(guest_xattr_list(OVERRIDE_KEY, true), b"");
+    }
+
+    #[test]
+    fn trusted_names_are_listed_to_the_guests_root_only() {
+        let mut list = b"user.a\0user.virtiofs.trusted.overlay.opaque\0".to_vec();
+        // A host name that is not mapped (a privileged host user set it).
+        list.extend_from_slice(b"trusted.b\0");
+        assert_eq!(guest_xattr_list(&list, false), b"user.a\0");
+        assert_eq!(
+            guest_xattr_list(&list, true),
+            b"user.a\0trusted.overlay.opaque\0trusted.b\0"
+        );
     }
 
     #[test]
@@ -3062,43 +3588,52 @@ mod tests {
         assert_eq!(host_xattr_name(b"user.containers.override_stat"), None);
     }
 
-    /// On a host file system with user xattrs: an override written through the `O_PATH`
-    /// descriptor the server keeps is read back, for a file and a folder, and a symlink takes
-    /// none.
+    /// On a host file system with user xattrs: an override written through a descriptor of a
+    /// file or folder is read back; "no such attribute" is no override; a symlink takes none.
     #[test]
-    fn overrides_are_kept_through_o_path_descriptors() {
+    fn overrides_are_kept_through_descriptors() {
         let dir = std::env::temp_dir().join(format!("krun-override-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("d")).unwrap();
         std::fs::write(dir.join("f"), b"x").unwrap();
         std::os::unix::fs::symlink("f", dir.join("l")).unwrap();
-        let open = |n: &str| {
+        let open = |n: &str, flags| {
             let p = CString::new(dir.join(n).to_str().unwrap()).unwrap();
-            let fd = unsafe {
-                libc::open(
-                    p.as_ptr(),
-                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
+            let fd = unsafe { libc::open(p.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
             assert!(fd >= 0);
             unsafe { File::from_raw_fd(fd) }
         };
-        let f = open("f");
-        match write_override(f.as_raw_fd(), "0:0:x") {
+        let f = open("f", libc::O_RDONLY);
+        assert_eq!(read_override(&f).unwrap(), None);
+        match write_override(&f, "0:0:x") {
             Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => {
-                eprintln!("no user xattrs on {}; skipped", dir.display());
+                eprintln!("SKIP: no user xattrs on {}", dir.display());
                 let _ = std::fs::remove_dir_all(&dir);
                 return;
             }
             r => r.unwrap(),
         }
-        assert_eq!(read_override(f.as_raw_fd()), Some((Some(0), Some(0), None)));
-        let d = open("d");
-        write_override(d.as_raw_fd(), "5:6:0750").unwrap();
+        assert_eq!(read_override(&f).unwrap(), Some((Some(0), Some(0), None)));
+        let d = open("d", libc::O_RDONLY | libc::O_DIRECTORY);
+        write_override(&d, "5:6:0750").unwrap();
         assert_eq!(
-            read_override(d.as_raw_fd()),
+            read_override(&d).unwrap(),
             Some((Some(5), Some(6), Some(0o750)))
         );
-        let l = open("l");
+        // A value that is no override, or longer than one, is an error, not "none".
+        write_override(&d, "5:junk:0750").unwrap();
+        assert_eq!(
+            read_override(&d).unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+        write_override(&d, &"7".repeat(100)).unwrap();
+        assert_eq!(
+            read_override(&d).unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+        remove_override(&d).unwrap();
+        remove_override(&d).unwrap();
+        assert_eq!(read_override(&d).unwrap(), None);
+        let l = open("l", libc::O_PATH);
         assert!(!can_override(stat(&l).unwrap().st_mode));
         assert!(can_override(stat(&f).unwrap().st_mode) && can_override(stat(&d).unwrap().st_mode));
         let _ = std::fs::remove_dir_all(&dir);
