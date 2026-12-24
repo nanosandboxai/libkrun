@@ -726,6 +726,13 @@ pub struct Config {
     ///
     /// The default is `false`.
     pub root_owned: bool,
+
+    /// Whether the share is served read-only (`PassthroughFsRo` sets it). A read-only root
+    /// share (`root_owned`) is served from a host file system without `user.*` attributes too:
+    /// it records no owners, and every entry is root's.
+    ///
+    /// The default is `false`.
+    pub read_only: bool,
 }
 
 impl Default for Config {
@@ -742,6 +749,7 @@ impl Default for Config {
             export_table: None,
             semantics: PermissionSemantics::LinuxComplete,
             root_owned: false,
+            read_only: false,
         }
     }
 }
@@ -1916,10 +1924,13 @@ impl PassthroughFs {
     }
 
     /// `create`'s open when the server keeps the guest's owners (`flags`: the guest's, `mode`:
-    /// the new file's guest permission bits). A new file gets the caller as its owner. A file
-    /// that has the name already (made on the host, or through another share, after the
-    /// guest's kernel last looked) is opened as it is, its owner and mode unchanged, unless the
-    /// guest asked for `O_EXCL`.
+    /// the new file's guest permission bits). A new file gets the caller as its owner. The
+    /// guest's kernel sends a create only for a name it takes for free, and checks no
+    /// permission on the file it gets back (it is new). A file that has the name already (made
+    /// on the host, or through another share, after the guest's kernel last looked) is
+    /// therefore not opened here: ESTALE has the guest's kernel look the name up again and open
+    /// the file as any other, with its check of the caller against the guest's owner and mode.
+    /// With `O_EXCL` it is EEXIST, as asked.
     fn create_virtual(
         &self,
         ctx: &Context,
@@ -1927,34 +1938,20 @@ impl PassthroughFs {
         name: &CStr,
         flags: i32,
         mode: u32,
-        kill_priv: bool,
     ) -> io::Result<(File, bool)> {
-        let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        let excl = flags & libc::O_EXCL != 0;
+        let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_CREAT | libc::O_EXCL;
         let host = host_bits(mode, false, self.cfg.root_owned);
-        let dir = parent.file.as_raw_fd();
-        let mut last = io::Error::from_raw_os_error(libc::ENOENT);
-        // The name can come and go on the host in between: a few tries.
-        for _ in 0..4 {
-            match open_file(dir, name, flags | libc::O_CREAT | libc::O_EXCL, host) {
-                Ok((file, append_only)) => {
-                    self.own_new(ctx, parent, name, libc::S_IFREG | mode, Some(&file))?;
-                    return Ok((file, append_only));
-                }
-                Err(e) if e.raw_os_error() == Some(libc::EEXIST) && flags & libc::O_EXCL == 0 => {}
-                Err(e) => return Err(e),
+        match open_file(parent.file.as_raw_fd(), name, flags, host) {
+            Ok((file, append_only)) => {
+                self.own_new(ctx, parent, name, libc::S_IFREG | mode, Some(&file))?;
+                Ok((file, append_only))
             }
-            match open_file(dir, name, flags & !libc::O_CREAT, 0) {
-                Ok((file, append_only)) => {
-                    if kill_priv && flags & libc::O_TRUNC != 0 {
-                        self.kill_suidgid(&file)?;
-                    }
-                    return Ok((file, append_only));
-                }
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => last = e,
-                Err(e) => return Err(e),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) && !excl => {
+                Err(io::Error::from_raw_os_error(libc::ESTALE))
             }
+            Err(e) => Err(e),
         }
-        Err(last)
     }
 
     fn set_creds(
@@ -2071,11 +2068,14 @@ impl FileSystem for PassthroughFs {
         let (st, mnt_id) = statx(&f)?;
 
         // A server that cannot chown keeps the guest's owners in `user.*` attributes, if the
-        // host file system has them. The guest's root file system is not served without: its
+        // host file system has them. The guest's writable root file system is not served without: its
         // files would be the host user's, which can be the uid of the guest's workload. Any
         // other share is served as before, with the host's owners.
         if self.my_uid.is_some() {
             if self.keeps_user_xattrs(&f) {
+                self.virtual_owner.store(true, Ordering::Relaxed);
+            } else if self.cfg.root_owned && self.cfg.read_only {
+                // Nothing is written there, so no owner needs keeping: every entry is root's.
                 self.virtual_owner.store(true, Ordering::Relaxed);
             } else if self.cfg.root_owned {
                 error!(
@@ -2357,7 +2357,7 @@ impl FileSystem for PassthroughFs {
 
         let guest_mode = mode & !(umask & 0o777);
         let (file, append_only) = if self.virtual_owner() {
-            self.create_virtual(&ctx, &data, name, flags as i32, guest_mode, kill_priv)?
+            self.create_virtual(&ctx, &data, name, flags as i32, guest_mode)?
         } else {
             open_file(
                 data.file.as_raw_fd(),

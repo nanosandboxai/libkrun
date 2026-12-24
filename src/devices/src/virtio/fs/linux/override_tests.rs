@@ -478,11 +478,12 @@ fn an_entry_without_its_owner_is_not_left_behind() {
     assert!(!s.dir.join("kept").exists());
 }
 
-/// I4: the guest's root file system is not served from a host file system without `user.*`
-/// attributes; another share is, with the host's owners. `KRUN_TEST_NO_USER_XATTR_DIR` names
+/// I4, N2: the guest's writable root file system is not served from a host file system
+/// without `user.*` attributes; a read-only one is, all root's; another share is, with the
+/// host's owners. `KRUN_TEST_NO_USER_XATTR_DIR` names
 /// a writable folder on such a file system (ramfs, for one); the test skips without it.
 #[test]
-fn a_share_without_user_xattrs_is_refused_as_the_root() {
+fn a_share_without_user_xattrs_is_refused_as_a_writable_root() {
     let Ok(top) = std::env::var("KRUN_TEST_NO_USER_XATTR_DIR") else {
         eprintln!("SKIP: KRUN_TEST_NO_USER_XATTR_DIR not set");
         return;
@@ -504,6 +505,27 @@ fn a_share_without_user_xattrs_is_refused_as_the_root() {
     let fs = PassthroughFs::new(cfg(false), Arc::new(InodeAllocator::new())).unwrap();
     fs.init(FsOptions::empty()).unwrap();
     assert!(!fs.virtual_owner());
+
+    // N2: a read-only root share records no owners, so it is served: everything root's.
+    std::fs::write(dir.join("f"), "").unwrap();
+    std::fs::set_permissions(dir.join("f"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let ro = super::super::super::read_only::PassthroughFsRo::new(
+        cfg(true),
+        Arc::new(InodeAllocator::new()),
+    )
+    .unwrap();
+    ro.init(FsOptions::empty()).unwrap();
+    let st = ro.lookup(root(), ROOT, &name("f")).unwrap().attr;
+    assert_eq!((st.st_uid, st.st_gid, st.st_mode & 0o7777), (0, 0, 0o644));
+    let st = ro.getattr(root(), ROOT, None).unwrap().0;
+    assert_eq!((st.st_uid, st.st_gid), (0, 0));
+    // Not read-only: still refused.
+    let rw = Config {
+        read_only: false,
+        ..cfg(true)
+    };
+    let fs = PassthroughFs::new(rw, Arc::new(InodeAllocator::new())).unwrap();
+    assert_eq!(errno(fs.init(FsOptions::empty())), Some(libc::ENOTSUP));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -566,8 +588,10 @@ fn owners_of_files_without_an_override_are_not_handed_on() {
     assert_eq!((st.st_uid, st.st_gid), (0, 0));
 }
 
-/// I7: CREATE of a name that already has a file (made on the host since the guest looked)
-/// opens that file: its owner and mode stay. With O_EXCL it fails.
+/// I7, N1: CREATE of a name that already has a file (made on the host since the guest looked)
+/// neither takes the file over nor opens it: the guest's kernel would check no permission on
+/// what it gets back. ESTALE has it look again and open the file with its check. With O_EXCL
+/// it is EEXIST.
 #[test]
 fn create_of_an_existing_name_takes_no_file_over() {
     let Some(s) = Share::new("create-existing", true) else {
@@ -577,29 +601,32 @@ fn create_of_an_existing_name_takes_no_file_over() {
     s.host_write("f", 0o600);
     s.set_override("f", "0:0:0644");
     let u = as_user(OTHER.0, OTHER.1);
-    let (e, h, _) =
-        s.fs.create(
-            u,
-            ROOT,
-            &name("f"),
-            0o666,
-            false,
-            libc::O_RDONLY as u32,
-            0,
-            ext(),
-        )
-        .unwrap();
-    s.fs.release(u, e.inode, 0, h.unwrap(), false, false, None)
-        .unwrap();
-    assert_eq!(
-        (e.attr.st_uid, e.attr.st_gid, e.attr.st_mode & 0o7777),
-        (0, 0, 0o644)
-    );
+    for flags in [
+        libc::O_WRONLY | libc::O_TRUNC,
+        libc::O_RDWR,
+        libc::O_WRONLY | libc::O_APPEND,
+        libc::O_RDONLY,
+    ] {
+        let r =
+            s.fs.create(u, ROOT, &name("f"), 0o666, false, flags as u32, 0, ext());
+        assert_eq!(errno(r), Some(libc::ESTALE), "flags {flags:o}");
+    }
+    assert_eq!(std::fs::read_to_string(s.dir.join("f")).unwrap(), "host");
     assert_eq!(s.override_of("f").as_deref(), Some("0:0:0644"));
+    assert_eq!(s.host_mode("f"), 0o600);
     let excl = (libc::O_RDWR | libc::O_EXCL) as u32;
     let r =
         s.fs.create(u, ROOT, &name("f"), 0o666, false, excl, 0, ext());
     assert_eq!(errno(r), Some(libc::EEXIST));
+    // The guest's retry: a lookup finds the file root's, which its kernel checks the caller
+    // against before it opens.
+    let st = s.attr("f");
+    assert_eq!((st.st_uid, st.st_gid, st.st_mode & 0o7777), (0, 0, 0o644));
+    let f = s.lookup(ROOT, "f").unwrap().inode;
+    assert_eq!(
+        errno(s.fs.access(u, f, libc::W_OK as u32)),
+        Some(libc::EACCES)
+    );
 }
 
 /// M1: a regular file from mknod gets the host mode and override of one from create.

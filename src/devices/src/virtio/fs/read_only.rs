@@ -60,6 +60,11 @@ pub struct PassthroughFsRo {
 
 impl PassthroughFsRo {
     pub fn new(cfg: passthrough::Config, inode_alloc: Arc<InodeAllocator>) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let cfg = passthrough::Config {
+            read_only: true,
+            ..cfg
+        };
         Ok(Self {
             inner: PassthroughFs::new(cfg, inode_alloc)?,
         })
