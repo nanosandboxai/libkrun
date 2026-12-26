@@ -1144,6 +1144,26 @@ pub extern "C" fn krun_set_fs_audit_fd(ctx_id: u32, fd: c_int) -> i32 {
     KRUN_SUCCESS
 }
 
+/// Sets the host file that gets a `1` when the guest's init has executed the workload's program.
+/// It is only ever created: a file or link that is there is left alone.
+#[allow(clippy::missing_safety_doc)]
+#[no_mangle]
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+pub unsafe extern "C" fn krun_set_workload_ran_file(ctx_id: u32, c_path: *const c_char) -> i32 {
+    if c_path.is_null() {
+        return -libc::EINVAL;
+    }
+    let path = match CStr::from_ptr(c_path).to_str() {
+        Ok(path) if !path.is_empty() => PathBuf::from(path),
+        _ => return -libc::EINVAL,
+    };
+    match CTX_MAP.lock().unwrap().entry(ctx_id) {
+        Entry::Occupied(mut ctx_cfg) => ctx_cfg.get_mut().vmr.workload_ran_file = Some(path),
+        Entry::Vacant(_) => return -libc::ENOENT,
+    }
+    KRUN_SUCCESS
+}
+
 /// Copies network metadata (see `virtio::net::audit`) to the datagram socket `fd`.
 /// libkrun takes ownership. Applies to the first network device that starts.
 #[no_mangle]

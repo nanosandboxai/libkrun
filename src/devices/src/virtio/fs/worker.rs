@@ -5,6 +5,7 @@ use utils::worker_message::WorkerMessage;
 
 use std::io;
 use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicI32;
 use std::sync::Arc;
 use std::thread;
@@ -105,6 +106,7 @@ impl FsWorker {
         read_only: bool,
         virtual_entries: Vec<VirtualDirEntry>,
         audit: Option<super::audit::FsAudit>,
+        workload_ran_file: Option<PathBuf>,
         stop_fd: EventFd,
         exit_code: Arc<AtomicI32>,
         #[cfg(target_os = "macos")] map_sender: Option<Sender<WorkerMessage>>,
@@ -114,20 +116,23 @@ impl FsWorker {
             Some(cfg) if read_only => {
                 let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
                 FsServer::ReadOnly(Server::new(
-                    AugmentFs::new(inner, &inode_alloc, virtual_entries).with_audit(audit),
+                    AugmentFs::new(inner, &inode_alloc, virtual_entries)
+                        .with_audit(audit)
+                        .with_workload_ran_file(workload_ran_file),
                 ))
             }
             Some(cfg) => {
                 let inner = PassthroughFs::new(cfg, inode_alloc.clone())?;
                 FsServer::ReadWrite(Server::new(
-                    AugmentFs::new(inner, &inode_alloc, virtual_entries).with_audit(audit),
+                    AugmentFs::new(inner, &inode_alloc, virtual_entries)
+                        .with_audit(audit)
+                        .with_workload_ran_file(workload_ran_file),
                 ))
             }
-            None => FsServer::Null(Server::new(AugmentFs::new(
-                NullFs,
-                &inode_alloc,
-                virtual_entries,
-            ))),
+            None => FsServer::Null(Server::new(
+                AugmentFs::new(NullFs, &inode_alloc, virtual_entries)
+                    .with_workload_ran_file(workload_ran_file),
+            )),
         };
         Ok(Self {
             queues,
@@ -297,6 +302,7 @@ mod tests {
     use super::super::super::queue::tests::VirtQueue;
     use super::*;
     use crate::legacy::DummyIrqChip;
+    use std::path::Path;
     use vm_memory::{Bytes, GuestAddress};
 
     const NEXT: u16 = 1;
@@ -306,6 +312,21 @@ mod tests {
 
     /// One request in the queue: descriptors (address, length, flags), and its place.
     fn reply(descriptors: &[(u64, u32, u16)], head: u16, request: &[u32]) -> (u16, Vec<i32>) {
+        reply_of((None, false), None, descriptors, head, request)
+    }
+
+    /// The same by the server of a folder (none: `NullFs`), read-only or not.
+    fn reply_of(
+        (folder, read_only): (Option<&Path>, bool),
+        workload_ran_file: Option<PathBuf>,
+        descriptors: &[(u64, u32, u16)],
+        head: u16,
+        request: &[u32],
+    ) -> (u16, Vec<i32>) {
+        let folder = folder.map(|dir| passthrough::Config {
+            root_dir: dir.to_str().unwrap().into(),
+            ..Default::default()
+        });
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
         let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
         for (i, (addr, len, flags)) in descriptors.iter().enumerate() {
@@ -326,10 +347,11 @@ mod tests {
             mem.clone(),
             false,
             None,
-            None,
-            false,
+            folder,
+            read_only,
             Vec::new(),
             None,
+            workload_ran_file,
             EventFd::new(0).unwrap(),
             Arc::default(),
             #[cfg(target_os = "macos")]
@@ -365,5 +387,50 @@ mod tests {
         );
         // An entry that is no request: the server does not look at it for ever.
         assert_eq!(reply(&[request, (REPLY, 64, WRITE)], 99, &read).0, 0);
+    }
+
+    /// The init's ioctl on `/`: FUSE_IOCTL, by its header and `fuse_ioctl_in`.
+    fn say_it_ran(server: (Option<&Path>, bool), file: Option<&Path>) -> Vec<i32> {
+        let mut ioctl = vec![72, 39, 7, 0, 1, 0, 0, 0, 0, 0];
+        ioctl.extend([0, 0, 0, 0x7603, 0, 0, 0, 0]);
+        let descriptors = [(HEADER, 72, NEXT), (REPLY, 64, WRITE)];
+        let (used, out) = reply_of(server, file.map(Into::into), &descriptors, 0, &ioctl);
+        assert_eq!(used, 1);
+        out
+    }
+
+    #[test]
+    fn every_root_server_says_that_the_workload_ran() {
+        let dir = std::env::temp_dir().join(format!("krun-ran-{}", std::process::id()));
+        let share = dir.join("share");
+        std::fs::create_dir_all(&share).unwrap();
+        let ok = vec![32, 0, 7, 0];
+        let servers = [(Some(&*share), false), (Some(&*share), true), (None, false)];
+        for (n, server) in servers.into_iter().enumerate() {
+            let file = dir.join(format!("ran-{n}"));
+            assert_eq!(say_it_ran(server, Some(&file)), ok, "{server:?}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"1", "{server:?}");
+            // Nobody asked for it: no error for the init to print.
+            assert_eq!(say_it_ran(server, None), ok, "{server:?}");
+        }
+        // Nothing of it is in the guest's folder.
+        assert_eq!(std::fs::read_dir(&share).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_sign_is_written_to_no_file_that_is_there() {
+        let dir = std::env::temp_dir().join(format!("krun-ran-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (link, to, there) = (dir.join("link"), dir.join("to"), dir.join("there"));
+        std::os::unix::fs::symlink(&to, &link).unwrap();
+        std::fs::write(&there, "the user's").unwrap();
+        for file in [&link, &there] {
+            let eexist = vec![16, -libc::EEXIST, 7, 0];
+            assert_eq!(say_it_ran((None, false), Some(file)), eexist);
+        }
+        assert!(!to.exists());
+        assert_eq!(std::fs::read(&there).unwrap(), b"the user's");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -2,6 +2,7 @@
 use crossbeam_channel::Sender;
 use std::cmp;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -55,6 +56,8 @@ pub struct Fs {
     virtual_entries: Vec<VirtualDirEntry>,
     /// The share's tag, for file activity records.
     audit_tag: String,
+    /// See `set_workload_ran_file`.
+    workload_ran_file: Option<PathBuf>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
     exit_code: Arc<AtomicI32>,
@@ -113,6 +116,7 @@ impl Fs {
             read_only,
             virtual_entries,
             audit_tag,
+            workload_ran_file: None,
             worker_thread: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
             exit_code,
@@ -123,6 +127,12 @@ impl Fs {
 
     pub fn id(&self) -> &str {
         defs::FS_DEV_ID
+    }
+
+    /// The host file that gets a `1` when the guest's init says that the workload's program was
+    /// executed. For the root share, the one the init asks.
+    pub fn set_workload_ran_file(&mut self, path: Option<PathBuf>) {
+        self.workload_ran_file = path;
     }
 
     pub fn set_shm_region(&mut self, shm_region: VirtioShmRegion) {
@@ -227,6 +237,7 @@ impl VirtioDevice for Fs {
             self.read_only,
             virtual_entries,
             super::audit::FsAudit::for_share(&self.audit_tag),
+            self.workload_ran_file.clone(),
             self.worker_stopfd.try_clone().unwrap(),
             self.exit_code.clone(),
             #[cfg(target_os = "macos")]

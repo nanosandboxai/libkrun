@@ -49,6 +49,7 @@
 #endif
 
 #define KRUN_EXIT_CODE_IOCTL 0x7602
+#define KRUN_WORKLOAD_RAN_IOCTL 0x7603
 
 #define KRUN_MAGIC "KRUN"
 #define KRUN_FOOTER_LEN 12
@@ -1200,6 +1201,42 @@ void set_exit_code(int code)
         perror("Error using the ioctl to set the exit code");
     }
 
+    close(fd);
+}
+
+/*
+ * nanosandbox: tell the host that the workload's program was executed. Without
+ * this a VM that ends may never have run it. Said over the virtiofs root, as
+ * the exit code.
+ *
+ * `fd` is the read end of the close-on-exec pipe whose write end the workload's
+ * process has: '1' comes right before execvp(), '0' after it failed, and the
+ * end of the file when the program runs or the process is gone. So a process
+ * that ends on its way to execvp() (its user, its cgroup) never counts.
+ */
+static void report_workload_ran(int fd)
+{
+    char last = '0', c;
+    ssize_t n;
+
+    while ((n = read(fd, &c, 1)) > 0 || (n < 0 && errno == EINTR)) {
+        if (n > 0) {
+            last = c;
+        }
+    }
+    close(fd);
+    if (n != 0 || last != '1' || is_virtiofs("/") != 1) {
+        return;
+    }
+
+    fd = open("/", O_RDONLY);
+    if (fd < 0) {
+        perror("Couldn't open root filesystem to report that the workload ran");
+        return;
+    }
+    if (ioctl(fd, KRUN_WORKLOAD_RAN_IOCTL, 0) < 0) {
+        perror("Error using the ioctl to report that the workload ran");
+    }
     close(fd);
 }
 
@@ -2611,6 +2648,8 @@ int main(int argc, char **argv)
 #endif
     if (mount_filesystems() < 0) {
         printf("Couldn't mount filesystems, bailing out\n");
+        // nanosandbox: without a code the host takes this for a success.
+        set_exit_code(125);
         exit(-2);
     }
 
@@ -2651,6 +2690,7 @@ int main(int argc, char **argv)
 
     if (mount(NULL, "/", NULL, MS_REC | MS_SHARED, NULL) < 0) {
         perror("Couldn't set shared propagation on the root mount");
+        set_exit_code(125);
         exit(-1);
     }
 #endif
@@ -2840,6 +2880,9 @@ int main(int argc, char **argv)
         init_pid1 = false;
     }
 #endif
+    // nanosandbox: see report_workload_ran(). Not as PID 1: nobody is left to
+    // report it.
+    int ran[2] = { -1, -1 };
     if (init_pid1) {
         goto exec_init;
     }
@@ -2853,6 +2896,13 @@ int main(int argc, char **argv)
 #if __linux__
     monitor_go_pipe(wl_go);
 #endif
+    if (pipe(ran) == 0) {
+        fcntl(ran[0], F_SETFD, FD_CLOEXEC);
+        fcntl(ran[1], F_SETFD, FD_CLOEXEC);
+    } else {
+        perror("pipe");
+        ran[0] = ran[1] = -1;
+    }
     // We need to fork ourselves, because pid 1 cannot doesn't receive SIGINT
     // signal
     int child = fork();
@@ -2889,10 +2939,16 @@ int main(int argc, char **argv)
             setuid_wrapper(config_uid);
         }
 
+        if (ran[1] >= 0 && write(ran[1], "1", 1) != 1) {
+            perror("write");
+        }
         if (execvp(exec_argv[0], exec_argv) < 0) {
             saved_errno = errno;
             printf("Couldn't execute '%s' inside the vm: %s\n", exec_argv[0],
                    strerror(errno));
+            if (ran[1] >= 0 && write(ran[1], "0", 1) != 1) {
+                perror("write");
+            }
             // Use the same exit code as chroot and podman do.
             if (saved_errno == ENOENT) {
                 exit(127);
@@ -2907,6 +2963,10 @@ int main(int argc, char **argv)
             monitor_place(child, wl_go[1]);
         }
 #endif
+        if (ran[1] >= 0) {
+            close(ran[1]);
+            report_workload_ran(ran[0]);
+        }
         // Wait until the workload's entrypoint has exited, ignoring any other
         // children.
 #if __linux__

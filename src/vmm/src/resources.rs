@@ -147,6 +147,9 @@ pub struct VmResources {
     /// The fs device.
     #[cfg(not(feature = "tee"))]
     pub fs: Vec<FsDeviceConfig>,
+    /// The host file that says the workload's program was executed.
+    #[cfg(not(feature = "tee"))]
+    pub workload_ran_file: Option<PathBuf>,
     /// The vsock device.
     pub vsock: VsockBuilder,
     /// The virtio-blk device.
@@ -414,6 +417,7 @@ mod tests {
             kernel_bundle: Default::default(),
             external_kernel: None,
             fs: Default::default(),
+            workload_ran_file: None,
             vsock: Default::default(),
             #[cfg(feature = "blk")]
             block: Default::default(),

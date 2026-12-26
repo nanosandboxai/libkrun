@@ -14,10 +14,12 @@
 use crossbeam_channel::Sender;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::io;
+use std::io::{self, Write};
 use std::mem;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 #[cfg(target_os = "macos")]
@@ -58,6 +60,21 @@ pub struct AugmentFs<T> {
     /// File activity records (nanosandbox activity monitoring), when the
     /// VMM was given an audit socket.
     audit: Option<FsAudit>,
+    /// The host file that says the workload's program was executed
+    /// (`krun_set_workload_ran_file`), until the guest said so.
+    workload_ran_file: Mutex<Option<PathBuf>>,
+}
+
+/// Writes the sign that the workload's program was executed. The guest can ask for it at any
+/// time, so all is the host's choice: where, what, and only a file that is new (`O_EXCL`,
+/// which follows no link either).
+fn write_workload_ran(path: &Path) -> io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(b"1")
 }
 
 /// An operation's outcome without its value, for the audit record.
@@ -74,6 +91,12 @@ impl<T> AugmentFs<T> {
     /// Record file activity for this share (see `super::audit`).
     pub fn with_audit(mut self, audit: Option<FsAudit>) -> Self {
         self.audit = audit;
+        self
+    }
+
+    /// Where to say that the workload's program was executed. For the guest's root share.
+    pub fn with_workload_ran_file(mut self, path: Option<PathBuf>) -> Self {
+        self.workload_ran_file = Mutex::new(path);
         self
     }
 }
@@ -101,6 +124,7 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> AugmentFs<T> {
             name_to_inode: RwLock::new(name_to_inode),
             inodes: RwLock::new(inodes),
             audit: None,
+            workload_ran_file: Mutex::new(None),
         }
     }
 
@@ -903,15 +927,53 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         // We can't use nix::request_code_none here since it's system-dependent
         // and we need the value from Linux.
         const VIRTIO_IOC_EXIT_CODE_REQ: u32 = 0x7602;
+        // nanosandbox: the init has executed the workload's program.
+        const VIRTIO_IOC_WORKLOAD_RAN_REQ: u32 = 0x7603;
 
         match cmd {
             VIRTIO_IOC_EXIT_CODE_REQ => {
                 exit_code.store(arg as i32, Ordering::SeqCst);
                 Ok(Vec::new())
             }
+            VIRTIO_IOC_WORKLOAD_RAN_REQ => {
+                if let Some(path) = self.workload_ran_file.lock().unwrap().take() {
+                    write_workload_ran(&path).map_err(|e| {
+                        error!("cannot say in {path:?} that the workload ran: {e}");
+                        linux_errno::linux_error(e)
+                    })?;
+                }
+                Ok(Vec::new())
+            }
             _ => self.inner.ioctl(
                 ctx, inode, handle, flags, cmd, arg, in_size, out_size, exit_code,
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::null_fs::NullFs;
+    use super::*;
+
+    #[test]
+    fn the_sign_that_the_workload_ran_is_written_once() {
+        let file = std::env::temp_dir().join(format!("krun-ran-once-{}", std::process::id()));
+        let fs = AugmentFs::new(NullFs, &InodeAllocator::new(), Vec::new())
+            .with_workload_ran_file(Some(file.clone()));
+        let exit_code = Arc::new(AtomicI32::new(i32::MAX));
+        let ctx = Context {
+            uid: 0,
+            gid: 0,
+            pid: 1,
+        };
+        let say = || fs.ioctl(ctx, 1, 0, 0, 0x7603, 0, 0, 0, &exit_code);
+        say().unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"1");
+        // It is no exit code.
+        assert_eq!(exit_code.load(Ordering::SeqCst), i32::MAX);
+        std::fs::remove_file(&file).unwrap();
+        say().unwrap();
+        assert!(!file.exists());
     }
 }

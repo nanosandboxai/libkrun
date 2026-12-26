@@ -1045,6 +1045,7 @@ pub fn build_microvm(
     attach_fs_devices(
         &mut vmm,
         &vm_resources.fs,
+        vm_resources.workload_ran_file.as_ref(),
         &mut _shm_manager,
         #[cfg(not(feature = "tee"))]
         export_table,
@@ -1898,6 +1899,7 @@ fn attach_mmio_device(
 fn attach_fs_devices(
     vmm: &mut Vmm,
     fs_devs: &[FsDeviceConfig],
+    workload_ran_file: Option<&PathBuf>,
     shm_manager: &mut ShmManager,
     #[cfg(not(feature = "tee"))] export_table: Option<ExportTable>,
     intc: IrqChip,
@@ -1918,6 +1920,12 @@ fn attach_fs_devices(
             )
             .unwrap(),
         ));
+
+        if config.fs_id == "/dev/root" {
+            fs.lock()
+                .unwrap()
+                .set_workload_ran_file(workload_ran_file.cloned());
+        }
 
         let id = format!("{}{}", String::from(fs.lock().unwrap().id()), i);
 
