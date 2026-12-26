@@ -1578,15 +1578,85 @@ impl PassthroughFs {
         Err(ebadf())
     }
 
-    fn do_getattr(&self, ctx: Context, inode: Inode) -> io::Result<(libc::stat64, Duration)> {
+    /// `by_name`: the request may be for whatever has the file's name now, see `replaced_by`.
+    fn do_getattr(
+        &self,
+        ctx: Context,
+        inode: Inode,
+        by_name: bool,
+    ) -> io::Result<(libc::stat64, Duration)> {
         let data = self.inode_or_open(inode)?;
 
-        let mut st = stat(&data.file)?;
-        self.guest_stat(&data.file, &mut st)?;
+        let new = if by_name {
+            self.replaced_by(&data)?
+        } else {
+            None
+        };
+        let st = match new {
+            Some(st) => st,
+            None => self.guest_now(&data.file)?,
+        };
         data.told.back(ctx.pid as u32);
+        // Also those of a new file: the guest's kernel takes their size for this inode, and
+        // an open that comes to the old file after all must find that it is another.
         self.told(&ctx, &data, version(&st));
 
         Ok((st, self.cfg.attr_timeout))
+    }
+
+    /// The attributes, as the guest sees them, of the regular file that the host put in the
+    /// place of `data`, if the guest can only mean that one: its kernel follows a name to
+    /// the old file without asking, and `stat` would say the old size until that times out.
+    /// ESTALE would have it look the name up, but fstat, which it does not tell from stat,
+    /// would fail. `None`: the request is for the old file, or that cannot be said.
+    fn replaced_by(&self, data: &InodeData) -> io::Result<Option<libc::stat64>> {
+        // An open FIFO, socket or device is not known here, nor is a working directory.
+        if data.kind != libc::S_IFREG || data.open.load(Ordering::Relaxed) > 0 {
+            return Ok(None);
+        }
+        let mut names = data.told.names(self.cfg.entry_timeout);
+        // The guest may know by now that a name leads to another file.
+        names.retain(|(parent, name)| self.names.get(*parent, name) == Some(data.inode));
+        if names.iter().any(|(p, name)| self.leads_to(*p, name, data)) {
+            return Ok(None);
+        }
+        let Some(((parent, name), others)) = names.split_first() else {
+            return Ok(None);
+        };
+        let Ok(parent) = self.shared_inode(*parent) else {
+            return Ok(None);
+        };
+
+        // Safe because this doesn't modify any memory and we check the return value.
+        let fd = unsafe {
+            libc::openat(
+                parent.file.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            // The name is gone, or cannot be examined.
+            return Ok(None);
+        }
+        // Safe because we just opened this fd.
+        let f = unsafe { File::from_raw_fd(fd) };
+        let (mut st, mnt_id) = statx(&f)?;
+        if (st.st_dev, mnt_id) != (data.dev, data.mnt_id) {
+            return Ok(None);
+        }
+        // Which of its names the guest means is not known, so all have to lead there.
+        let same = others.iter().all(|(parent, name)| {
+            let parent = self.shared_inode(*parent).ok();
+            let other = parent.and_then(|p| lstat_at(&p, name));
+            other.is_some_and(|o| (o.st_dev, o.st_ino) == (st.st_dev, st.st_ino))
+        });
+        if !same {
+            return Ok(None);
+        }
+        self.guest_stat(&f, &mut st)?;
+        // The guest's kernel gives an inode up that changes its type.
+        Ok((st.st_mode & libc::S_IFMT == data.kind).then_some(st))
     }
 
     fn do_unlink(&self, parent: Inode, name: &CStr, flags: libc::c_int) -> io::Result<()> {
@@ -2482,7 +2552,7 @@ impl FileSystem for PassthroughFs {
         inode: Inode,
         _handle: Option<Handle>,
     ) -> io::Result<(libc::stat64, Duration)> {
-        self.do_getattr(ctx, inode)
+        self.do_getattr(ctx, inode, true)
     }
 
     fn setattr(
@@ -2649,7 +2719,7 @@ impl FileSystem for PassthroughFs {
             }
         }
 
-        self.do_getattr(ctx, inode)
+        self.do_getattr(ctx, inode, false)
     }
 
     fn rename(

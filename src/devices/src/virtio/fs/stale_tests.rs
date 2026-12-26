@@ -52,6 +52,19 @@ impl Share {
             .release(ctx(), inode, 0, handle, false, false, None)?;
         Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
     }
+
+    /// The host renames a new file over `name`.
+    #[cfg(target_os = "linux")]
+    fn replace(&self, name: &str, text: &str) {
+        std::fs::write(self.dir.join("new"), text).unwrap();
+        std::fs::rename(self.dir.join("new"), self.dir.join(name)).unwrap();
+    }
+
+    /// stat and fstat: the guest's kernel does not say which.
+    #[cfg(target_os = "linux")]
+    fn stat(&self, inode: Inode) -> libc::stat64 {
+        self.fs.getattr(ctx(), inode, None).unwrap().0
+    }
 }
 
 impl Drop for Share {
@@ -152,6 +165,213 @@ fn a_file_the_host_deleted_works_while_it_is_open() {
             assert_eq!(errno(s.fs.lookup(ctx(), fuse::ROOT_ID, c"f")), ENOENT);
         }
     }
+}
+
+/// `stat` by a name that the guest's kernel still follows to the old file: the reply is that
+/// of the file the host renamed over it, whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_replaced_file_has_the_attributes_of_the_new_one() {
+    use std::os::unix::fs::MetadataExt;
+    let s = Share::new("replaced-stat");
+    let f = s.dir.join("f");
+    std::fs::write(&f, "old").unwrap();
+    let old = s.lookup("f");
+    assert_eq!(s.read(old).unwrap(), "old");
+    s.replace("f", "a longer text");
+    let (st, new) = (s.stat(old), std::fs::metadata(&f).unwrap());
+    assert_eq!((st.st_size, st.st_ino), (13, new.ino()));
+    assert_eq!((st.st_nlink, st.st_mtime), (1, new.mtime()));
+    // The host goes on with it, by the same name or with another file.
+    std::fs::write(&f, "short").unwrap();
+    assert_eq!(s.stat(old).st_size, 5);
+    s.replace("f", "and again");
+    assert_eq!(s.stat(old).st_size, 9);
+    // The old inode is no more the file of that name than before.
+    assert!(is_stale(s.read(old)));
+    let new = s.lookup("f");
+    assert_ne!(new, old);
+    assert_eq!(s.read(new).unwrap(), "and again");
+    // The guest knows now where the name leads, so it means the old file by the old inode.
+    assert_eq!((s.stat(old).st_size, s.stat(new).st_size), (3, 9));
+}
+
+/// Requests for the old file itself, though its name leads to a new one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_replaced_file_that_is_meant_itself_has_its_own_attributes() {
+    let mut s = Share::new("replaced-own");
+    let known = |name: &str| {
+        std::fs::write(s.dir.join(name), "old").unwrap();
+        s.lookup(name)
+    };
+    // It is open.
+    let open = known("open");
+    let handle = s.fs.open(ctx(), open, false, 0).unwrap().0.unwrap();
+    s.replace("open", "a longer text");
+    assert_eq!(s.stat(open).st_size, 3);
+    s.fs.release(ctx(), open, 0, handle, false, false, None)
+        .unwrap();
+    assert_eq!(s.stat(open).st_size, 13);
+    // The name is gone.
+    let gone = known("gone");
+    std::fs::remove_file(s.dir.join("gone")).unwrap();
+    assert_eq!(s.stat(gone).st_size, 3);
+    // The reply to a change that was made to it.
+    let changed = known("changed");
+    let mut st = s.stat(changed);
+    s.replace("changed", "a longer text");
+    st.st_mode = (st.st_mode & !0o777) | 0o640;
+    let chmod = || {
+        s.fs.setattr(ctx(), changed, st, None, SetattrValid::MODE)
+            .map(|(st, _)| (st.st_size, st.st_mode & 0o777))
+    };
+    assert!(is_stale(chmod()));
+    assert_eq!(chmod().unwrap(), (3, 0o640));
+    // The guest's kernel no longer goes by the name without a lookup.
+    let late = known("late");
+    s.replace("late", "a longer text");
+    s.fs.cfg.entry_timeout = Duration::ZERO;
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(s.stat(late).st_size, 3);
+}
+
+/// A file with several names, of which the guest's kernel does not say the one it means.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_still_has_a_name_has_its_own_attributes() {
+    let s = Share::new("replaced-links");
+    let (f, g) = (s.dir.join("f"), s.dir.join("g"));
+    std::fs::write(&f, "old").unwrap();
+    std::fs::hard_link(&f, &g).unwrap();
+    let old = s.lookup("f");
+    // The guest knows `f` only, and is sent back to look it up.
+    s.replace("f", "a longer text");
+    assert_eq!(errno(s.fs.getattr(ctx(), old, None)), ENOENT);
+    // Then `g` as well, which is still the old file.
+    assert_eq!(s.lookup("g"), old);
+    assert_eq!(s.stat(old).st_size, 3);
+    // Both are replaced: by two files, and by one.
+    s.replace("g", "another one");
+    assert_eq!(s.stat(old).st_size, 3);
+    std::fs::remove_file(&g).unwrap();
+    assert_eq!(s.stat(old).st_size, 3);
+    std::fs::hard_link(&f, &g).unwrap();
+    assert_eq!(s.stat(old).st_size, 13);
+
+    // The same with a backup, which the guest finds by its new name.
+    std::fs::write(s.dir.join("h"), "old").unwrap();
+    let old = s.lookup("h");
+    std::fs::rename(s.dir.join("h"), s.dir.join("h~")).unwrap();
+    std::fs::write(s.dir.join("h"), "a longer text").unwrap();
+    assert_eq!(s.stat(old).st_size, 13);
+    assert_eq!(s.lookup("h~"), old);
+    assert_eq!(s.stat(old).st_size, 3);
+}
+
+/// The guest's kernel takes the size of the reply for the old inode. The server must know,
+/// or an open of the old file would be read, and edited, only up to that size.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_size_of_the_new_file_is_not_taken_for_that_of_the_old() {
+    let s = Share::new("replaced-back");
+    let (f, b) = (s.dir.join("f"), s.dir.join("f~"));
+    let direct = |inode| {
+        let (_, opts) = s.fs.open(ctx(), inode, false, 0)?;
+        io::Result::Ok(opts.contains(OpenOptions::DIRECT_IO))
+    };
+    // The host puts the old file back.
+    std::fs::write(&f, "a longer text").unwrap();
+    let old = s.lookup("f");
+    std::fs::rename(&f, &b).unwrap();
+    std::fs::write(&f, "new").unwrap();
+    assert_eq!(s.stat(old).st_size, 3);
+    std::fs::rename(&b, &f).unwrap();
+    assert!(is_stale(direct(old)));
+    assert_eq!(s.lookup("f"), old);
+    // The guest may have dropped that reply.
+    assert!(direct(old).unwrap());
+
+    // The old one is opened without a name, as one that is mounted elsewhere in the guest.
+    std::fs::write(s.dir.join("g"), "a longer text").unwrap();
+    let old = s.lookup("g");
+    s.replace("g", "new");
+    assert_eq!(s.stat(old).st_size, 3);
+    assert!(is_stale(direct(old)));
+    assert!(direct(old).unwrap());
+}
+
+/// What has the name now is no regular file, or is out of the guest's reach.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_replaced_file_has_the_attributes_of_no_other_kind_of_file() {
+    let s = Share::new("replaced-kind");
+    let out = Share::new("replaced-kind-out");
+    std::fs::write(s.dir.join("target"), "a longer text").unwrap();
+    type Make = fn(&std::path::Path);
+    let kinds: [(&str, Make); 3] = [
+        ("link", |p| std::os::unix::fs::symlink("target", p).unwrap()),
+        ("folder", |p| std::fs::create_dir(p).unwrap()),
+        ("socket", |p| {
+            std::os::unix::net::UnixListener::bind(p).unwrap();
+        }),
+    ];
+    for (name, make) in kinds {
+        let p = s.dir.join(name);
+        std::fs::write(&p, "old").unwrap();
+        let old = s.lookup(name);
+        std::fs::remove_file(&p).unwrap();
+        make(&p);
+        let st = s.stat(old);
+        let kind = st.st_mode & libc::S_IFMT;
+        assert_eq!((st.st_size, kind), (3, libc::S_IFREG), "{name}");
+    }
+
+    // Another file in a folder that the host moved out of the share.
+    let d = s.dir.join("d");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("f"), "old").unwrap();
+    let dir = s.lookup("d");
+    let old = s.fs.lookup(ctx(), dir, c"f").unwrap().inode;
+    std::fs::rename(d.join("f"), s.dir.join("kept")).unwrap();
+    std::fs::write(d.join("f"), "a longer text").unwrap();
+    assert_eq!(s.stat(old).st_size, 13);
+    std::fs::rename(&d, out.dir.join("d")).unwrap();
+    assert_eq!(s.stat(old).st_size, 3);
+}
+
+/// A file that the host mounted over the name. Needs `CAP_SYS_ADMIN`; says SKIP without.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_mounted_over_the_name_is_not_the_new_one() {
+    // In a thread of its own, whose mounts end with it.
+    let check = || {
+        let none = std::ptr::null();
+        let private = libc::MS_REC | libc::MS_PRIVATE;
+        // Safe because the strings outlive the calls, and we check the return values.
+        let apart = unsafe {
+            libc::unshare(libc::CLONE_NEWNS) == 0
+                && libc::mount(none, c"/".as_ptr(), none, private, none.cast()) == 0
+        };
+        if !apart {
+            eprintln!("SKIP replaced-mount: {}", io::Error::last_os_error());
+            return;
+        }
+        let s = Share::new("replaced-mount");
+        std::fs::write(s.dir.join("f"), "old").unwrap();
+        std::fs::write(s.dir.join("n"), "a longer text").unwrap();
+        let old = s.lookup("f");
+        let path = |name| CString::new(s.dir.join(name).to_str().unwrap()).unwrap();
+        let (f, n) = (path("f"), path("n"));
+        // Safe as above.
+        let res = unsafe { libc::mount(n.as_ptr(), f.as_ptr(), none, libc::MS_BIND, none.cast()) };
+        assert_eq!(res, 0, "{}", io::Error::last_os_error());
+        let size = s.stat(old).st_size;
+        // Safe as above.
+        unsafe { libc::umount2(f.as_ptr(), libc::MNT_DETACH) };
+        assert_eq!(size, 3);
+    };
+    std::thread::scope(|t| t.spawn(check).join().unwrap());
 }
 
 /// A temporary name that is linked or renamed to the final one and removed, as git writes

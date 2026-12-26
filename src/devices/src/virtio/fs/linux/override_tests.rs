@@ -529,6 +529,45 @@ fn a_share_without_user_xattrs_is_refused_as_a_writable_root() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file that the host renamed over one the guest knows has its own guest owner and mode, not
+/// those of the file before it, and none of the host's.
+#[test]
+fn a_replaced_file_has_the_owner_of_the_new_one() {
+    let Some(s) = Share::new("replaced", true) else {
+        return;
+    };
+    let seen = |inode| {
+        let st = s.fs.getattr(root(), inode, None).unwrap().0;
+        (st.st_uid, st.st_gid, st.st_mode & 0o7777, st.st_size)
+    };
+    s.host_write("f", 0o600);
+    s.set_override("f", "1234:1235:0640");
+    let old = s.lookup(ROOT, "f").unwrap().inode;
+    assert_eq!(seen(old), (1234, 1235, 0o640, 4));
+    s.host_write("n", 0o600);
+    s.set_override("n", "7:8:0444");
+    std::fs::rename(s.dir.join("n"), s.dir.join("f")).unwrap();
+    assert_eq!(seen(old), (7, 8, 0o444, 4));
+    // One without an override is root's here.
+    s.host_write("n", 0o644);
+    std::fs::rename(s.dir.join("n"), s.dir.join("f")).unwrap();
+    assert_eq!(seen(old), (0, 0, 0o644, 4));
+    // One that is no regular file for the guest is not the new one.
+    s.host_write("n", 0o600);
+    s.set_override("n", "7:8:020444");
+    std::fs::rename(s.dir.join("n"), s.dir.join("f")).unwrap();
+    assert_eq!(seen(old), (1234, 1235, 0o640, 4));
+    // An owner that cannot be read is an error, as for a lookup.
+    s.host_write("n", 0o600);
+    s.set_override("n", "what");
+    std::fs::rename(s.dir.join("n"), s.dir.join("f")).unwrap();
+    assert_eq!(
+        errno(s.fs.getattr(root(), old, None)),
+        errno(s.lookup(ROOT, "f"))
+    );
+    assert_eq!(errno(s.lookup(ROOT, "f")), Some(libc::EIO));
+}
+
 /// I6: a symlink's, fifo's or socket's guest owner goes with its last name; one recorded for
 /// an earlier file with the same inode number is not another's; and none outlives the server:
 /// then such a file is root's on the root share.
