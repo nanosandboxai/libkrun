@@ -287,6 +287,14 @@ impl Told {
         }
     }
 
+    /// As if the names were looked up that much earlier.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn age_names(&self, by: Duration) {
+        for name in &mut self.0.lock().unwrap().names {
+            name.at -= by;
+        }
+    }
+
     /// The guest wrote up to `end`, and the file is as `now`. The guest's kernel makes its
     /// size at least that. If the file's is another, the host changed it as well, and what
     /// is kept here then differs from the file, so that the next open finds out.

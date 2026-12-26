@@ -1587,15 +1587,16 @@ impl PassthroughFs {
     ) -> io::Result<(libc::stat64, Duration)> {
         let data = self.inode_or_open(inode)?;
 
+        let mut st = stat(&data.file)?;
         let new = if by_name {
-            self.replaced_by(&data)?
+            self.replaced_by(&data, &st)?
         } else {
             None
         };
-        let st = match new {
-            Some(st) => st,
-            None => self.guest_now(&data.file)?,
-        };
+        match new {
+            Some(new) => st = new,
+            None => self.guest_stat(&data.file, &mut st)?,
+        }
         data.told.back(ctx.pid as u32);
         // Also those of a new file: the guest's kernel takes their size for this inode, and
         // an open that comes to the old file after all must find that it is another.
@@ -1605,11 +1606,19 @@ impl PassthroughFs {
     }
 
     /// The attributes, as the guest sees them, of the regular file that the host put in the
-    /// place of `data`, if the guest can only mean that one: its kernel follows a name to
-    /// the old file without asking, and `stat` would say the old size until that times out.
-    /// ESTALE would have it look the name up, but fstat, which it does not tell from stat,
-    /// would fail. `None`: the request is for the old file, or that cannot be said.
-    fn replaced_by(&self, data: &InodeData) -> io::Result<Option<libc::stat64>> {
+    /// place of `data`, whose host stat is `old`: the guest's kernel follows a name to the old
+    /// file without asking, and `stat` would say the old size until that times out. ESTALE
+    /// would have it look the name up, but fstat, which it does not tell from stat, would
+    /// fail. `None`: the request is for the old file, or that cannot be said.
+    /// The guest can still mean the old file: by an `O_PATH` descriptor, or a bind mount of it
+    /// in the guest. That gets the new one's attributes while the names count, and the guest
+    /// keeps them for `attr_timeout` more: about 11 s in all.
+    /// Of a file with more than `MAX_NAMES` names, only those that are kept are compared.
+    fn replaced_by(
+        &self,
+        data: &InodeData,
+        old: &libc::stat64,
+    ) -> io::Result<Option<libc::stat64>> {
         // An open FIFO, socket or device is not known here, nor is a working directory.
         if data.kind != libc::S_IFREG || data.open.load(Ordering::Relaxed) > 0 {
             return Ok(None);
@@ -1617,7 +1626,12 @@ impl PassthroughFs {
         let mut names = data.told.names(self.cfg.entry_timeout);
         // The guest may know by now that a name leads to another file.
         names.retain(|(parent, name)| self.names.get(*parent, name) == Some(data.inode));
-        if names.iter().any(|(p, name)| self.leads_to(*p, name, data)) {
+        let still = names.iter().any(|(parent, name)| {
+            let parent = self.inodes.read().unwrap().get(parent).cloned();
+            let st = parent.and_then(|p| lstat_at(&p, name));
+            st.is_some_and(|st| (st.st_dev, st.st_ino) == (old.st_dev, old.st_ino))
+        });
+        if still {
             return Ok(None);
         }
         let Some(((parent, name), others)) = names.split_first() else {

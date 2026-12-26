@@ -200,7 +200,7 @@ fn a_replaced_file_has_the_attributes_of_the_new_one() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_replaced_file_that_is_meant_itself_has_its_own_attributes() {
-    let mut s = Share::new("replaced-own");
+    let s = Share::new("replaced-own");
     let known = |name: &str| {
         std::fs::write(s.dir.join(name), "old").unwrap();
         s.lookup(name)
@@ -231,8 +231,8 @@ fn a_replaced_file_that_is_meant_itself_has_its_own_attributes() {
     // The guest's kernel no longer goes by the name without a lookup.
     let late = known("late");
     s.replace("late", "a longer text");
-    s.fs.cfg.entry_timeout = Duration::ZERO;
-    std::thread::sleep(Duration::from_millis(1100));
+    let data = s.fs.inodes.read().unwrap().get(&late).cloned().unwrap();
+    data.told.age_names(Duration::from_secs(7));
     assert_eq!(s.stat(late).st_size, 3);
 }
 
