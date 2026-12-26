@@ -2658,6 +2658,7 @@ int main(int argc, char **argv)
     if (krun_root) {
         if (mkdir("/newroot", 0755) < 0 && errno != EEXIST) {
             perror("mkdir(/newroot)");
+            set_exit_code(125);
             exit(-1);
         }
 
@@ -2667,16 +2668,21 @@ int main(int argc, char **argv)
         if (try_mount(krun_root, "/newroot", krun_root_fstype, 0,
                       krun_root_options) < 0) {
             perror("mount KRUN_BLOCK_ROOT_DEVICE");
+            set_exit_code(125);
             exit(-1);
         }
         free(krun_root);
         free(krun_root_fstype);
         free(krun_root_options);
 
+        // nanosandbox: the virtiofs root, to report a failure after the switch.
+        int old_root = open("/", O_RDONLY | O_CLOEXEC);
+
         chdir("/newroot");
 
         if (mount(".", "/", NULL, MS_MOVE, NULL) < 0) {
             perror("remount root");
+            set_exit_code(125);
             exit(-1);
         }
         chroot(".");
@@ -2684,7 +2690,13 @@ int main(int argc, char **argv)
         // we must mount filesystems again after chrooting
         if (mount_filesystems() < 0) {
             printf("Couldn't mount filesystems, bailing out\n");
+            if (ioctl(old_root, KRUN_EXIT_CODE_IOCTL, 125) < 0) {
+                perror("Error using the ioctl to set the exit code");
+            }
             exit(-2);
+        }
+        if (old_root >= 0) {
+            close(old_root);
         }
     }
 
