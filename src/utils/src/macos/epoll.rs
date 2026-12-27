@@ -243,16 +243,20 @@ impl Epoll {
                         ));
                     }
                 }
-                let _ = unsafe {
-                    libc::kevent(
-                        self.queue,
-                        kevs.as_ptr() as *const libc::kevent,
-                        kevs.len() as i32,
-                        ptr::null_mut(),
-                        0,
-                        ptr::null(),
-                    )
-                };
+                // One by one: kevent() stops at the first filter that is not
+                // registered, and would leave the ones behind it.
+                for kev in &kevs {
+                    let _ = unsafe {
+                        libc::kevent(
+                            self.queue,
+                            kev as *const Kevent as *const libc::kevent,
+                            1,
+                            ptr::null_mut(),
+                            0,
+                            ptr::null(),
+                        )
+                    };
+                }
             }
         }
         Ok(())
@@ -369,6 +373,20 @@ mod tests {
 
         assert_eq!(event.data(), 2);
         assert_eq!(event.fd(), 2);
+    }
+
+    #[test]
+    fn delete_removes_a_write_filter_that_is_alone() {
+        let epoll = Epoll::new().unwrap();
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = ours.as_raw_fd();
+        let out = EpollEvent::new(EventSet::OUT, 7);
+        epoll.ctl(ControlOperation::Add, fd, &out).unwrap();
+        epoll
+            .ctl(ControlOperation::Delete, fd, &EpollEvent::default())
+            .unwrap();
+        let mut events = vec![EpollEvent::default(); 4];
+        assert_eq!(epoll.wait(4, 0, &mut events).unwrap(), 0);
     }
 
     #[test]

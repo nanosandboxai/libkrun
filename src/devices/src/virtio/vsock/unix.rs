@@ -9,7 +9,7 @@ use nix::sys::socket::{
     accept, bind, connect, listen, recv, send, shutdown, socket, AddressFamily, Backlog, MsgFlags,
     Shutdown, SockFlag, SockType, UnixAddr,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::Wrapping;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -27,6 +27,79 @@ use utils::epoll::EventSet;
 
 use vm_memory::GuestMemoryMmap;
 
+const SHUTDOWN_MASK: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SHUTDOWN_SEND;
+
+/// What the guest sent and the host socket has not taken yet. Whoever reads that
+/// socket may stop for as long as it likes, so a write never waits for it: that
+/// would hold up the event loop, and with it every other connection. The guest gets
+/// its credit back only as the bytes are taken, which bounds what is kept here.
+#[derive(Default)]
+struct Pending(VecDeque<u8>);
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Write `data` behind what is kept. Returns how much of it the socket took.
+    fn write(&mut self, fd: RawFd, data: &[u8]) -> Result<usize, Errno> {
+        let taken = match self.is_empty() {
+            true => send_some(fd, data)?,
+            false => 0,
+        };
+        let rest = &data[taken..];
+        if self.0.len() + rest.len() > defs::CONN_TX_BUF_SIZE {
+            // The guest sends more than its credit allows.
+            return Err(Errno::ENOBUFS);
+        }
+        self.0.extend(rest);
+        Ok(taken)
+    }
+
+    /// Write on what is kept. Returns how much of it the socket took.
+    fn flush(&mut self, fd: RawFd) -> Result<usize, Errno> {
+        let mut taken = 0;
+        while !self.is_empty() {
+            let n = send_some(fd, self.0.as_slices().0)?;
+            if n == 0 {
+                return Ok(taken);
+            }
+            self.0.drain(..n);
+            taken += n;
+        }
+        // Give the memory back.
+        self.0 = VecDeque::new();
+        Ok(taken)
+    }
+}
+
+/// Write what `fd`, which is non-blocking, takes now: that can be nothing.
+fn send_some(fd: RawFd, data: &[u8]) -> Result<usize, Errno> {
+    #[cfg(target_os = "macos")]
+    let flags = MsgFlags::empty();
+    #[cfg(target_os = "linux")]
+    let flags = MsgFlags::MSG_NOSIGNAL;
+
+    if data.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        match send(fd, data, flags) {
+            Err(Errno::EINTR) => {}
+            Err(Errno::EAGAIN) => return Ok(0),
+            sent => return sent,
+        }
+    }
+}
+
+/// What the guest asked for while bytes of it were [`Pending`]: done after them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Then {
+    GoOn,
+    Shutdown,
+    Release,
+}
+
 pub struct UnixProxy {
     id: u64,
     cid: u64,
@@ -42,10 +115,29 @@ pub struct UnixProxy {
     peer_shutdown: u32,
     peer_fwd_cnt: Wrapping<u32>,
     peer_buf_alloc: u32,
+    pending: Pending,
+    then: Then,
+    /// Bytes of the guest that the host socket took.
     tx_cnt: Wrapping<u32>,
     last_tx_cnt_sent: Wrapping<u32>,
     push_cnt: Wrapping<u32>,
     rx_cnt: Wrapping<u32>,
+}
+
+/// Reads and writes of a proxy never wait. (`MSG_DONTWAIT` is not enough: macOS
+/// ignores it in `send`.)
+fn set_nonblocking(fd: &OwnedFd, id: u64) {
+    match fcntl(fd, FcntlArg::F_GETFL) {
+        Ok(flags) => match OFlag::from_bits(flags) {
+            Some(flags) => {
+                if let Err(e) = fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)) {
+                    warn!("error switching to non-blocking: id={id}, err={e}");
+                }
+            }
+            None => error!("invalid fd flags id={id}"),
+        },
+        Err(e) => error!("couldn't obtain fd flags id={id}, err={e}"),
+    };
 }
 
 fn proxy_fd_create(id: u64) -> Result<OwnedFd, ProxyError> {
@@ -57,18 +149,7 @@ fn proxy_fd_create(id: u64) -> Result<OwnedFd, ProxyError> {
     )
     .map_err(ProxyError::CreatingSocket)?;
 
-    // macOS forces us to do this here instead of just using SockFlag::SOCK_NONBLOCK above.
-    match fcntl(&fd, FcntlArg::F_GETFL) {
-        Ok(flags) => match OFlag::from_bits(flags) {
-            Some(flags) => {
-                if let Err(e) = fcntl(&fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)) {
-                    warn!("error switching to non-blocking: id={id}, err={e}");
-                }
-            }
-            None => error!("invalid fd flags id={id}"),
-        },
-        Err(e) => error!("couldn't obtain fd flags id={id}, err={e}"),
-    };
+    set_nonblocking(&fd, id);
 
     #[cfg(target_os = "macos")]
     {
@@ -117,6 +198,8 @@ impl UnixProxy {
             peer_buf_alloc: 0,
             peer_fwd_cnt: Wrapping(0),
             path,
+            pending: Pending::default(),
+            then: Then::GoOn,
             tx_cnt: Wrapping(0),
             last_tx_cnt_sent: Wrapping(0),
             push_cnt: Wrapping(0),
@@ -136,6 +219,7 @@ impl UnixProxy {
         rxq: Arc<Mutex<MuxerRxQ>>,
     ) -> Self {
         debug!("new_reverse: id={id} local_port={local_port} peer_port={peer_port}");
+        set_nonblocking(&fd, id);
         UnixProxy {
             id,
             cid,
@@ -149,6 +233,8 @@ impl UnixProxy {
             queue,
             rxq,
             rx_cnt: Wrapping(0),
+            pending: Pending::default(),
+            then: Then::GoOn,
             tx_cnt: Wrapping(0),
             last_tx_cnt_sent: Wrapping(0),
             peer_buf_alloc: 0,
@@ -159,18 +245,79 @@ impl UnixProxy {
     }
 
     fn switch_to_connected(&mut self) {
+        // (The socket stays non-blocking.)
         self.status = ProxyStatus::Connected;
-        match fcntl(&self.fd, FcntlArg::F_GETFL) {
-            Ok(flags) => match OFlag::from_bits(flags) {
-                Some(flags) => {
-                    if let Err(e) = fcntl(&self.fd, FcntlArg::F_SETFL(flags & !OFlag::O_NONBLOCK)) {
-                        warn!("error switching to blocking: id={}, err={}", self.id, e);
-                    }
-                }
-                None => error!("invalid fd flags id={}", self.id),
-            },
-            Err(e) => error!("couldn't obtain fd flags id={}, err={}", self.id, e),
+    }
+
+    /// What to wait for on the host socket.
+    fn events(&self) -> EventSet {
+        let mut events = EventSet::empty();
+        if self.status == ProxyStatus::Connected && self.then != Then::Release {
+            events |= EventSet::IN;
+        }
+        if !self.pending.is_empty() {
+            events |= EventSet::OUT;
+        }
+        events
+    }
+
+    fn poll(&self) -> Option<(u64, RawFd, EventSet)> {
+        Some((self.id, self.fd.as_raw_fd(), self.events()))
+    }
+
+    /// Count `taken` more bytes that the host socket took, and give the guest their
+    /// credit back once it is worth a packet.
+    fn give_credit(&mut self, taken: usize, update: &mut ProxyUpdate) {
+        self.tx_cnt += Wrapping(taken as u32);
+        if taken == 0 || (self.tx_cnt - self.last_tx_cnt_sent).0 < self.peer_buf_alloc / 2 {
+            return;
+        }
+        debug!(
+            "sending credit update: id={}, tx_cnt={}, last_tx_cnt={}",
+            self.id, self.tx_cnt, self.last_tx_cnt_sent
+        );
+        self.last_tx_cnt_sent = self.tx_cnt;
+        let rx = MuxerRx::CreditUpdate {
+            local_port: self.local_port,
+            peer_port: self.peer_port,
+            fwd_cnt: self.tx_cnt.0,
         };
+        push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
+        update.signal_queue = true;
+    }
+
+    /// The host socket takes nothing any more: tell the guest, which would wait for
+    /// credit that never comes.
+    fn end(&mut self, why: Errno) -> ProxyUpdate {
+        debug!("ending proxy: id={}, err={why}", self.id);
+        self.push_reset();
+        self.status = ProxyStatus::Closed;
+        self.pending = Pending::default();
+        ProxyUpdate {
+            polling: self.poll(),
+            signal_queue: true,
+            remove_proxy: ProxyRemoval::Deferred,
+            ..Default::default()
+        }
+    }
+
+    /// Write on what the host socket did not take before.
+    fn write_on(&mut self) -> ProxyUpdate {
+        let taken = match self.pending.flush(self.fd.as_raw_fd()) {
+            Ok(taken) => taken,
+            Err(e) => return self.end(e),
+        };
+        let mut update = ProxyUpdate::default();
+        if self.then == Then::GoOn {
+            self.give_credit(taken, &mut update);
+        } else if self.pending.is_empty() {
+            update = match self.then {
+                Then::Shutdown => self.finish_shutdown(),
+                _ => self.removal(),
+            };
+        }
+        update.polling = self.poll();
+        update
     }
 
     fn push_connect_rsp(&self, result: i32) {
@@ -313,9 +460,9 @@ impl UnixProxy {
             .set_fwd_cnt(self.tx_cnt.0);
     }
 
-    fn do_shutdown(&self, pkt: &VsockPacket) {
-        let recv_off = pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
-        let send_off = pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0;
+    fn do_shutdown(&self, flags: u32) {
+        let recv_off = flags & uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
+        let send_off = flags & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0;
 
         let how = if recv_off && send_off {
             Shutdown::Both
@@ -327,6 +474,52 @@ impl UnixProxy {
 
         if let Err(e) = shutdown(self.fd.as_raw_fd(), how) {
             warn!("error sending shutdown to socket: {e}");
+        }
+    }
+
+    fn shut(&mut self, flags: u32) -> ProxyUpdate {
+        let shutdown = flags & SHUTDOWN_MASK;
+        if shutdown == 0 || self.peer_shutdown == SHUTDOWN_MASK {
+            return ProxyUpdate::default();
+        }
+
+        self.peer_shutdown |= shutdown;
+        if !self.pending.is_empty() {
+            self.then = Then::Shutdown;
+            return ProxyUpdate::default();
+        }
+        self.finish_shutdown()
+    }
+
+    /// The guest's shutdown, behind all that it sent before.
+    fn finish_shutdown(&mut self) -> ProxyUpdate {
+        self.then = Then::GoOn;
+        self.do_shutdown(self.peer_shutdown);
+
+        if self.peer_shutdown != SHUTDOWN_MASK {
+            return ProxyUpdate::default();
+        }
+
+        self.push_reset();
+        let mut update = self.removal();
+        self.status = ProxyStatus::Closed;
+        update.signal_queue = true;
+        update
+    }
+
+    fn removal(&self) -> ProxyUpdate {
+        // A connection that never reached Connected carries no data and is not
+        // registered for polling yet, so there is nothing to reserve its id for.
+        // Keeping it would leave the accepted host socket open, and its peer
+        // blocked, until the reaper reclaims the proxy.
+        let remove_proxy = match self.status {
+            ProxyStatus::ReverseInit | ProxyStatus::Connecting => ProxyRemoval::Immediate,
+            _ => ProxyRemoval::Deferred,
+        };
+
+        ProxyUpdate {
+            remove_proxy,
+            ..Default::default()
         }
     }
 }
@@ -409,54 +602,22 @@ impl Proxy for UnixProxy {
 
     fn sendmsg(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
         let mut update = ProxyUpdate::default();
-
-        let ret = if let Some(buf) = pkt.buf() {
-            #[cfg(target_os = "macos")]
-            let flags = MsgFlags::empty();
-
-            #[cfg(target_os = "linux")]
-            let flags = MsgFlags::MSG_NOSIGNAL;
-
-            match send(self.fd.as_raw_fd(), buf, flags) {
-                Ok(sent) => {
-                    if sent != buf.len() {
-                        error!("couldn't set everything: buf={}, sent={}", buf.len(), sent);
-                    }
-                    self.tx_cnt += Wrapping(sent as u32);
-                    sent as i32
-                }
-                Err(err) => {
-                    #[cfg(target_os = "macos")]
-                    let errno = -linux_errno_raw(err as i32);
-
-                    #[cfg(target_os = "linux")]
-                    let errno = -(err as i32);
-                    errno
-                }
-            }
-        } else {
-            -libc::EINVAL
+        let Some(buf) = pkt.buf() else {
+            return update;
         };
-
-        if ret > 0 && (self.tx_cnt - self.last_tx_cnt_sent).0 >= self.peer_buf_alloc / 2 {
-            debug!(
-                "sending credit update: id={}, tx_cnt={}, last_tx_cnt={}",
-                self.id, self.tx_cnt, self.last_tx_cnt_sent
-            );
-            self.last_tx_cnt_sent = self.tx_cnt;
-
-            let rx = MuxerRx::CreditUpdate {
-                local_port: pkt.dst_port(),
-                peer_port: pkt.src_port(),
-                fwd_cnt: self.tx_cnt.0,
-            };
-
-            push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
-            update.signal_queue = true;
+        if self.status == ProxyStatus::Closed {
+            return update;
         }
 
-        debug!("sendmsg ret={ret}");
-
+        let waited = !self.pending.is_empty();
+        let taken = match self.pending.write(self.fd.as_raw_fd(), buf) {
+            Ok(taken) => taken,
+            Err(e) => return self.end(e),
+        };
+        self.give_credit(taken, &mut update);
+        if !waited && !self.pending.is_empty() {
+            update.polling = self.poll();
+        }
         update
     }
 
@@ -487,10 +648,12 @@ impl Proxy for UnixProxy {
         self.peer_buf_alloc = pkt.buf_alloc();
         self.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
 
-        self.status = ProxyStatus::Connected;
+        if self.status != ProxyStatus::Closed {
+            self.status = ProxyStatus::Connected;
+        }
 
         ProxyUpdate {
-            polling: Some((self.id, self.fd.as_raw_fd(), EventSet::IN)),
+            polling: self.poll(),
             ..Default::default()
         }
     }
@@ -523,7 +686,7 @@ impl Proxy for UnixProxy {
         self.switch_to_connected();
 
         ProxyUpdate {
-            polling: Some((self.id, self.fd.as_raw_fd(), EventSet::IN)),
+            polling: self.poll(),
             ..Default::default()
         }
     }
@@ -533,25 +696,7 @@ impl Proxy for UnixProxy {
     }
 
     fn shutdown(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
-        const SHUTDOWN_MASK: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SHUTDOWN_SEND;
-
-        let shutdown = pkt.flags() & SHUTDOWN_MASK;
-        if shutdown == 0 || self.peer_shutdown == SHUTDOWN_MASK {
-            return ProxyUpdate::default();
-        }
-
-        self.peer_shutdown |= shutdown;
-        self.do_shutdown(pkt);
-
-        if self.peer_shutdown != SHUTDOWN_MASK {
-            return ProxyUpdate::default();
-        }
-
-        self.push_reset();
-        let mut update = self.release();
-        self.status = ProxyStatus::Closed;
-        update.signal_queue = true;
-        update
+        self.shut(pkt.flags())
     }
 
     fn release(&mut self) -> ProxyUpdate {
@@ -560,19 +705,14 @@ impl Proxy for UnixProxy {
             self.id, self.tx_cnt, self.last_tx_cnt_sent
         );
 
-        // A connection that never reached Connected carries no data and is not
-        // registered for polling yet, so there is nothing to reserve its id for.
-        // Keeping it would leave the accepted host socket open, and its peer
-        // blocked, until the reaper reclaims the proxy.
-        let remove_proxy = match self.status {
-            ProxyStatus::ReverseInit | ProxyStatus::Connecting => ProxyRemoval::Immediate,
-            _ => ProxyRemoval::Deferred,
-        };
-
-        ProxyUpdate {
-            remove_proxy,
-            ..Default::default()
+        if !self.pending.is_empty() {
+            self.then = Then::Release;
+            return ProxyUpdate {
+                polling: self.poll(),
+                ..Default::default()
+            };
         }
+        self.removal()
     }
 
     fn process_event(&mut self, evset: EventSet) -> ProxyUpdate {
@@ -588,7 +728,8 @@ impl Proxy for UnixProxy {
             }
 
             self.status = ProxyStatus::Closed;
-            update.polling = Some((self.id, self.fd.as_raw_fd(), EventSet::empty()));
+            self.pending = Pending::default();
+            update.polling = self.poll();
             update.signal_queue = true;
             update.remove_proxy = ProxyRemoval::Deferred;
 
@@ -618,12 +759,13 @@ impl Proxy for UnixProxy {
                     );
 
                     self.push_reset();
+                    self.pending = Pending::default();
                     update.signal_queue = true;
-                    update.polling = Some((self.id(), self.fd.as_raw_fd(), EventSet::empty()));
+                    update.polling = self.poll();
                     return update;
                 } else if self.status == ProxyStatus::WaitingCreditUpdate {
                     debug!("process_event: WaitingCreditUpdate");
-                    update.polling = Some((self.id(), self.fd.as_raw_fd(), EventSet::empty()));
+                    update.polling = self.poll();
                 }
             } else {
                 debug!("EventSet::IN while not connected: {:?}", self.status);
@@ -637,8 +779,11 @@ impl Proxy for UnixProxy {
                 self.push_connect_rsp(0);
                 update.signal_queue = true;
                 update.polling = Some((self.id(), self.fd.as_raw_fd(), EventSet::IN));
-            } else {
-                error!("EventSet::OUT while not connecting");
+            } else if !self.pending.is_empty() {
+                let written = self.write_on();
+                update.polling = written.polling;
+                update.remove_proxy = written.remove_proxy;
+                update.signal_queue |= written.signal_queue;
             }
         }
 
@@ -750,5 +895,148 @@ impl Proxy for UnixAcceptorProxy {
 impl AsRawFd for UnixAcceptorProxy {
     fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    /// A reader that stops holds nothing up, and gets every byte in order once it
+    /// goes on.
+    #[test]
+    fn a_write_never_waits_and_loses_nothing() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let ours = OwnedFd::from(ours);
+        set_nonblocking(&ours, 0);
+        let fd = ours.as_raw_fd();
+        let sent: Vec<u8> = (0..1_000_000u32).flat_map(u32::to_le_bytes).collect();
+        let mut pending = Pending::default();
+        let mut taken = 0;
+        for packet in sent.chunks(60_000) {
+            taken += pending.write(fd, packet).unwrap();
+        }
+        assert!(taken < sent.len() && taken + pending.0.len() == sent.len());
+
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            theirs.read_to_end(&mut got).unwrap();
+            got
+        });
+        while !pending.is_empty() {
+            taken += pending.flush(fd).unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(taken, sent.len());
+        drop(ours);
+        assert!(reader.join().unwrap() == sent);
+    }
+
+    #[test]
+    fn more_than_the_credit_and_a_reader_that_left_are_errors() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let ours = OwnedFd::from(ours);
+        set_nonblocking(&ours, 0);
+        let fd = ours.as_raw_fd();
+        let mut pending = Pending::default();
+        let packet = vec![0; 64 * 1024];
+        let refused = (0..1000).find_map(|_| pending.write(fd, &packet).err());
+        assert_eq!(refused, Some(Errno::ENOBUFS));
+        assert!(pending.0.len() <= defs::CONN_TX_BUF_SIZE);
+        drop(theirs);
+        assert!(pending.flush(fd).is_err());
+    }
+
+    const MANY: usize = 500_000;
+
+    /// A connection of the host that reads nothing yet, with `MANY` bytes that the
+    /// guest sent on their way, more than the socket takes.
+    fn proxy_with_bytes_left() -> (UnixProxy, UnixStream, Vec<u8>) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mem = GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)]).unwrap();
+        let queue = Arc::new(Mutex::new(VirtQueue::new(16)));
+        let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
+        let mut proxy = UnixProxy::new_reverse(1, 3, 5000, 1024, ours.into(), mem, queue, rxq);
+        proxy.peer_buf_alloc = 256 * 1024;
+        proxy.switch_to_connected();
+        let sent: Vec<u8> = (0..MANY).map(|n| (n / 251 + n) as u8).collect();
+        for packet in sent.chunks(60_000) {
+            let fd = proxy.fd.as_raw_fd();
+            let taken = proxy.pending.write(fd, packet).unwrap();
+            proxy.give_credit(taken, &mut ProxyUpdate::default());
+        }
+        assert!(!proxy.pending.is_empty());
+        assert_eq!(proxy.events(), EventSet::IN | EventSet::OUT);
+        (proxy, theirs, sent)
+    }
+
+    fn read_all(mut theirs: UnixStream) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut got = Vec::new();
+            theirs.read_to_end(&mut got).unwrap();
+            got
+        })
+    }
+
+    /// Drive the proxy until nothing is left to write.
+    fn write_out(proxy: &mut UnixProxy) -> ProxyUpdate {
+        loop {
+            let update = proxy.process_event(EventSet::OUT);
+            if proxy.pending.is_empty() {
+                return update;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// The guest gets credit only for what the host took, and all of it in the end.
+    #[test]
+    fn credit_comes_with_the_reader() {
+        let (mut proxy, theirs, sent) = proxy_with_bytes_left();
+        assert!((proxy.tx_cnt.0 as usize) < MANY);
+        let reader = read_all(theirs);
+        write_out(&mut proxy);
+        assert_eq!(proxy.tx_cnt.0 as usize, MANY);
+        assert!(MANY as u32 - proxy.last_tx_cnt_sent.0 < proxy.peer_buf_alloc / 2);
+        assert_eq!(proxy.events(), EventSet::IN);
+        drop(proxy);
+        assert!(reader.join().unwrap() == sent);
+    }
+
+    /// The guest that closes, or resets, with bytes on their way: they arrive before
+    /// the end does.
+    #[test]
+    fn what_was_sent_before_a_close_arrives() {
+        for reset in [false, true] {
+            let (mut proxy, theirs, sent) = proxy_with_bytes_left();
+            let first = match reset {
+                true => proxy.release(),
+                false => proxy.shut(SHUTDOWN_MASK),
+            };
+            assert!(matches!(first.remove_proxy, ProxyRemoval::Keep));
+            assert!(proxy.events().contains(EventSet::OUT));
+            let reader = read_all(theirs);
+            let last = write_out(&mut proxy);
+            assert!(matches!(last.remove_proxy, ProxyRemoval::Deferred));
+            assert_eq!(proxy.events() & EventSet::OUT, EventSet::empty());
+            drop(proxy);
+            assert!(reader.join().unwrap() == sent, "reset: {reset}");
+        }
+    }
+
+    /// The host that closes with bytes on their way: they are dropped, and the guest
+    /// is told instead of waiting for credit.
+    #[test]
+    fn a_host_that_closes_ends_the_connection() {
+        let (mut proxy, theirs, _) = proxy_with_bytes_left();
+        drop(theirs);
+        let told = proxy.rxq.lock().unwrap().len();
+        let update = proxy.process_event(EventSet::OUT);
+        assert!(proxy.status == ProxyStatus::Closed && proxy.pending.is_empty());
+        assert!(update.signal_queue && proxy.events().is_empty());
+        assert!(matches!(update.remove_proxy, ProxyRemoval::Deferred));
+        assert_eq!(proxy.rxq.lock().unwrap().len(), told + 1);
     }
 }

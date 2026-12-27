@@ -230,6 +230,15 @@ impl VsockMuxer {
         }
     }
 
+    /// Apply the polling of `update` while its proxy is still locked: later, it could
+    /// undo what the muxer's thread has asked for since.
+    fn poll_locked(&self, mut update: ProxyUpdate) -> ProxyUpdate {
+        if let Some((id, fd, evset)) = update.polling.take() {
+            self.update_polling(id, fd, evset);
+        }
+        update
+    }
+
     fn process_proxy_update(&self, id: u64, update: ProxyUpdate) {
         if let Some(polling) = update.polling {
             self.update_polling(polling.0, polling.1, polling.2);
@@ -586,12 +595,10 @@ impl VsockMuxer {
     fn process_op_response(&self, pkt: &VsockPacket) {
         debug!("OP_RESPONSE");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        let update = self
-            .proxy_map
-            .read()
-            .unwrap()
-            .get(&id)
-            .map(|proxy| proxy.lock().unwrap().process_op_response(pkt));
+        let update = self.proxy_map.read().unwrap().get(&id).map(|proxy| {
+            let mut proxy = proxy.lock().unwrap();
+            self.poll_locked(proxy.process_op_response(pkt))
+        });
         update
             .as_ref()
             .and_then(|u| u.push_accept)
@@ -611,12 +618,10 @@ impl VsockMuxer {
     fn process_op_shutdown(&self, pkt: &VsockPacket) {
         debug!("OP_SHUTDOWN");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        let update = self
-            .proxy_map
-            .read()
-            .unwrap()
-            .get(&id)
-            .map(|proxy| proxy.lock().unwrap().shutdown(pkt));
+        let update = self.proxy_map.read().unwrap().get(&id).map(|proxy| {
+            let mut proxy = proxy.lock().unwrap();
+            self.poll_locked(proxy.shutdown(pkt))
+        });
         if let Some(update) = update {
             self.process_proxy_update(id, update);
         }
@@ -625,12 +630,10 @@ impl VsockMuxer {
     fn process_op_credit_update(&self, pkt: &VsockPacket) {
         debug!("OP_CREDIT_UPDATE");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
-        let update = self
-            .proxy_map
-            .read()
-            .unwrap()
-            .get(&id)
-            .map(|proxy| proxy.lock().unwrap().update_peer_credit(pkt));
+        let update = self.proxy_map.read().unwrap().get(&id).map(|proxy| {
+            let mut proxy = proxy.lock().unwrap();
+            self.poll_locked(proxy.update_peer_credit(pkt))
+        });
         if let Some(update) = update {
             self.process_proxy_update(id, update);
         }
@@ -684,7 +687,8 @@ impl VsockMuxer {
                 pkt.src_port(),
                 pkt.dst_port()
             );
-            Some(proxy_lock.lock().unwrap().release())
+            let mut proxy = proxy_lock.lock().unwrap();
+            Some(self.poll_locked(proxy.release()))
         } else {
             debug!("invalid OP_RST for {}", pkt.src_port());
             None

@@ -189,7 +189,13 @@ impl MuxerThread {
 
                         let update = self.proxy_map.read().unwrap().get(&id).map(|proxy_lock| {
                             let mut proxy = proxy_lock.lock().unwrap();
-                            proxy.process_event(evset)
+                            let mut update = proxy.process_event(evset);
+                            // While it is locked: later, it could undo what the
+                            // device's thread has asked for since.
+                            if let Some((id, fd, evset)) = update.polling.take() {
+                                self.update_polling(id, fd, evset);
+                            }
+                            update
                         });
 
                         if let Some(update) = update {
