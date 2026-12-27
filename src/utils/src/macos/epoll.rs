@@ -202,17 +202,9 @@ impl Epoll {
                     if e.raw_os_error() != Some(libc::EPIPE) {
                         return Err(e);
                     }
-                    // The peer has just left, and kqueue takes no write filter for
-                    // it. epoll would take it and report a hang-up: so does this
-                    // event, once.
-                    let mut gone = Kevent::new(
-                        fd as usize,
-                        libc::EVFILT_USER,
-                        libc::EV_ADD | libc::EV_ONESHOT,
-                        event.u64,
-                    );
-                    gone.0.fflags = libc::NOTE_TRIGGER;
-                    self.change(&gone)?;
+                    // The peer has just left, and kqueue may take no write filter for
+                    // it. epoll would take it and report a hang-up.
+                    self.hang_up(fd, event.u64)?;
                 }
             }
             ControlOperation::Delete => {
@@ -228,6 +220,13 @@ impl Epoll {
                     kevs.push(Kevent::new(
                         fd as usize,
                         libc::EVFILT_WRITE,
+                        libc::EV_DELETE,
+                        event.u64,
+                    ));
+                    // The hang-up of `Add` that nobody has seen yet.
+                    kevs.push(Kevent::new(
+                        fd as usize,
+                        libc::EVFILT_USER,
                         libc::EV_DELETE,
                         event.u64,
                     ));
@@ -259,6 +258,18 @@ impl Epoll {
             }
         }
         Ok(())
+    }
+
+    /// Have `fd` be reported as hung up, once.
+    fn hang_up(&self, fd: RawFd, data: u64) -> io::Result<()> {
+        let mut gone = Kevent::new(
+            fd as usize,
+            libc::EVFILT_USER,
+            libc::EV_ADD | libc::EV_ONESHOT,
+            data,
+        );
+        gone.0.fflags = libc::NOTE_TRIGGER;
+        self.change(&gone)
     }
 
     fn change(&self, kev: &Kevent) -> io::Result<()> {
@@ -431,6 +442,23 @@ mod tests {
             assert_eq!(events[0].data(), 7);
             assert!(events[0].event_set().contains(EventSet::HANG_UP));
         }
+    }
+
+    /// What `ctl` does where kqueue refuses the filter: that depends on the moment.
+    #[test]
+    fn a_hang_up_is_told_once_and_goes_with_its_file() {
+        let epoll = Epoll::new().unwrap();
+        let mut events = vec![EpollEvent::default(); 4];
+        epoll.hang_up(5, 7).unwrap();
+        assert_eq!(epoll.wait(4, 0, &mut events).unwrap(), 1);
+        assert_eq!(events[0].data(), 7);
+        assert_eq!(events[0].event_set(), EventSet::HANG_UP);
+        assert_eq!(epoll.wait(4, 0, &mut events).unwrap(), 0);
+        epoll.hang_up(5, 7).unwrap();
+        epoll
+            .ctl(ControlOperation::Delete, 5, &EpollEvent::default())
+            .unwrap();
+        assert_eq!(epoll.wait(4, 0, &mut events).unwrap(), 0);
     }
 
     #[test]
