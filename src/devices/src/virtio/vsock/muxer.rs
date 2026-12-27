@@ -9,7 +9,7 @@ use super::defs::uapi;
 use super::muxer_rxq::{rx_to_pkt, MuxerRxQ};
 use super::muxer_thread::MuxerThread;
 use super::packet::{TsiConnectReq, TsiGetnameRsp, VsockPacket};
-use super::proxy::{Proxy, ProxyRemoval, ProxyUpdate};
+use super::proxy::{Proxy, ProxyRemoval, ProxyStatus, ProxyUpdate};
 use super::reaper::ReaperThread;
 #[cfg(target_os = "macos")]
 use super::timesync::TimesyncThread;
@@ -550,7 +550,18 @@ impl VsockMuxer {
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
         let mut proxy_map = self.proxy_map.write().unwrap();
 
-        if let Some(proxy) = proxy_map.get(&id) {
+        let known = proxy_map.get(&id).map(|p| p.lock().unwrap().status());
+        if known == Some(ProxyStatus::Closed) {
+            // One that has ended, and is written out or removed yet: not this one.
+            debug!("OP_REQUEST for a connection that is ending: id={id}");
+            if let (Some(mem), Some(queue)) = (&self.mem, &self.queue) {
+                let rx = MuxerRx::Reset {
+                    local_port: pkt.dst_port(),
+                    peer_port: pkt.src_port(),
+                };
+                push_packet(self.cid, rx, &self.rxq, queue, mem);
+            }
+        } else if let Some(proxy) = proxy_map.get(&id) {
             if let Some(update) = proxy.lock().unwrap().confirm_connect(pkt) {
                 self.process_proxy_update(id, update);
             }

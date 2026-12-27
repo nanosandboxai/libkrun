@@ -14,6 +14,7 @@ use std::num::Wrapping;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "macos")]
@@ -32,13 +33,36 @@ const SHUTDOWN_MASK: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SH
 /// What the guest sent and the host socket has not taken yet. Whoever reads that
 /// socket may stop for as long as it likes, so a write never waits for it: that
 /// would hold up the event loop, and with it every other connection. The guest gets
-/// its credit back only as the bytes are taken, which bounds what is kept here.
-#[derive(Default)]
-struct Pending(VecDeque<u8>);
+/// its credit back only as the bytes are taken, which bounds what is kept here, and
+/// all connections together keep at most [`MAX_WAITING`].
+struct Pending {
+    bytes: VecDeque<u8>,
+    /// What all of them keep.
+    all: &'static AtomicUsize,
+}
+
+/// The most that waits for all the readers of the VM.
+const MAX_WAITING: usize = 256 * 1024 * 1024;
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+impl Default for Pending {
+    fn default() -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            all: &WAITING,
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.all.fetch_sub(self.bytes.len(), Ordering::Relaxed);
+    }
+}
 
 impl Pending {
     fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.bytes.is_empty()
     }
 
     /// Write `data` behind what is kept. Returns how much of it the socket took.
@@ -48,11 +72,14 @@ impl Pending {
             false => 0,
         };
         let rest = &data[taken..];
-        if self.0.len() + rest.len() > defs::CONN_TX_BUF_SIZE {
-            // The guest sends more than its credit allows.
+        let all = self.all.fetch_add(rest.len(), Ordering::Relaxed);
+        if self.bytes.len() + rest.len() > defs::CONN_TX_BUF_SIZE || all + rest.len() > MAX_WAITING
+        {
+            // The guest sends more than its credit allows, or too many read nothing.
+            self.all.fetch_sub(rest.len(), Ordering::Relaxed);
             return Err(Errno::ENOBUFS);
         }
-        self.0.extend(rest);
+        self.bytes.extend(rest);
         Ok(taken)
     }
 
@@ -60,15 +87,16 @@ impl Pending {
     fn flush(&mut self, fd: RawFd) -> Result<usize, Errno> {
         let mut taken = 0;
         while !self.is_empty() {
-            let n = send_some(fd, self.0.as_slices().0)?;
+            let n = send_some(fd, self.bytes.as_slices().0)?;
             if n == 0 {
                 return Ok(taken);
             }
-            self.0.drain(..n);
+            self.bytes.drain(..n);
+            self.all.fetch_sub(n, Ordering::Relaxed);
             taken += n;
         }
         // Give the memory back.
-        self.0 = VecDeque::new();
+        self.bytes = VecDeque::new();
         Ok(taken)
     }
 }
@@ -92,12 +120,16 @@ fn send_some(fd: RawFd, data: &[u8]) -> Result<usize, Errno> {
     }
 }
 
-/// What the guest asked for while bytes of it were [`Pending`]: done after them.
+/// What happened while bytes of the guest were [`Pending`]: acted on after them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Then {
     GoOn,
+    /// The guest shut its side down.
     Shutdown,
+    /// The guest reset the connection. (It is `Closed` at once.)
     Release,
+    /// The host's peer writes no more, and may still read.
+    HostDone,
 }
 
 pub struct UnixProxy {
@@ -252,7 +284,7 @@ impl UnixProxy {
     /// What to wait for on the host socket.
     fn events(&self) -> EventSet {
         let mut events = EventSet::empty();
-        if self.status == ProxyStatus::Connected && self.then != Then::Release {
+        if self.status == ProxyStatus::Connected && self.then != Then::HostDone {
             events |= EventSet::IN;
         }
         if !self.pending.is_empty() {
@@ -301,6 +333,27 @@ impl UnixProxy {
         }
     }
 
+    /// The host's peer writes no more. It may still read what waits for it; if it is
+    /// gone, the next write says so.
+    fn host_closed(&mut self) -> ProxyUpdate {
+        if !self.pending.is_empty() {
+            self.status = ProxyStatus::Connected;
+            self.then = Then::HostDone;
+            return ProxyUpdate {
+                polling: self.poll(),
+                signal_queue: true,
+                ..Default::default()
+            };
+        }
+        debug!("endpoint closed, sending reset: id={}", self.id);
+        self.push_reset();
+        ProxyUpdate {
+            polling: self.poll(),
+            signal_queue: true,
+            ..Default::default()
+        }
+    }
+
     /// Write on what the host socket did not take before.
     fn write_on(&mut self) -> ProxyUpdate {
         let taken = match self.pending.flush(self.fd.as_raw_fd()) {
@@ -308,13 +361,25 @@ impl UnixProxy {
             Err(e) => return self.end(e),
         };
         let mut update = ProxyUpdate::default();
-        if self.then == Then::GoOn {
+        // Also behind a shutdown: that may be of the guest's reading side only.
+        if self.status != ProxyStatus::Closed {
             self.give_credit(taken, &mut update);
-        } else if self.pending.is_empty() {
+        }
+        if self.pending.is_empty() {
+            let told = update.signal_queue;
             update = match self.then {
+                Then::GoOn => update,
                 Then::Shutdown => self.finish_shutdown(),
-                _ => self.removal(),
+                Then::Release => self.removal(),
+                Then::HostDone => {
+                    self.push_reset();
+                    self.status = ProxyStatus::Closed;
+                    let mut update = self.removal();
+                    update.signal_queue = true;
+                    update
+                }
             };
+            update.signal_queue |= told;
         }
         update.polling = self.poll();
         update
@@ -461,19 +526,17 @@ impl UnixProxy {
     }
 
     fn do_shutdown(&self, flags: u32) {
-        let recv_off = flags & uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
-        let send_off = flags & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0;
-
-        let how = if recv_off && send_off {
-            Shutdown::Both
-        } else if recv_off {
-            Shutdown::Read
-        } else {
-            Shutdown::Write
-        };
-
-        if let Err(e) = shutdown(self.fd.as_raw_fd(), how) {
-            warn!("error sending shutdown to socket: {e}");
+        // One after the other: with one side down already, macOS refuses both at
+        // once and leaves the other one open.
+        for (flag, how) in [
+            (uapi::VSOCK_FLAGS_SHUTDOWN_SEND, Shutdown::Write),
+            (uapi::VSOCK_FLAGS_SHUTDOWN_RCV, Shutdown::Read),
+        ] {
+            if flags & flag != 0 {
+                if let Err(e) = shutdown(self.fd.as_raw_fd(), how) {
+                    debug!("error sending shutdown to socket: {e}");
+                }
+            }
         }
     }
 
@@ -484,6 +547,11 @@ impl UnixProxy {
         }
 
         self.peer_shutdown |= shutdown;
+        if self.peer_shutdown == uapi::VSOCK_FLAGS_SHUTDOWN_RCV {
+            // That is no matter of what the guest sends.
+            self.do_shutdown(self.peer_shutdown);
+            return ProxyUpdate::default();
+        }
         if !self.pending.is_empty() {
             self.then = Then::Shutdown;
             return ProxyUpdate::default();
@@ -507,7 +575,9 @@ impl UnixProxy {
         update
     }
 
+    /// The end of the connection. The proxy goes later, the host's peer learns it now.
     fn removal(&self) -> ProxyUpdate {
+        self.do_shutdown(SHUTDOWN_MASK);
         // A connection that never reached Connected carries no data and is not
         // registered for polling yet, so there is nothing to reserve its id for.
         // Keeping it would leave the accepted host socket open, and its peer
@@ -707,6 +777,7 @@ impl Proxy for UnixProxy {
 
         if !self.pending.is_empty() {
             self.then = Then::Release;
+            self.status = ProxyStatus::Closed;
             return ProxyUpdate {
                 polling: self.poll(),
                 ..Default::default()
@@ -753,16 +824,7 @@ impl Proxy for UnixProxy {
                 }
 
                 if self.status == ProxyStatus::Closed {
-                    debug!(
-                        "process_event: endpoint closed, sending reset: id={}",
-                        self.id
-                    );
-
-                    self.push_reset();
-                    self.pending = Pending::default();
-                    update.signal_queue = true;
-                    update.polling = self.poll();
-                    return update;
+                    return self.host_closed();
                 } else if self.status == ProxyStatus::WaitingCreditUpdate {
                     debug!("process_event: WaitingCreditUpdate");
                     update.polling = self.poll();
@@ -918,7 +980,7 @@ mod tests {
         for packet in sent.chunks(60_000) {
             taken += pending.write(fd, packet).unwrap();
         }
-        assert!(taken < sent.len() && taken + pending.0.len() == sent.len());
+        assert!(taken < sent.len() && taken + pending.bytes.len() == sent.len());
 
         let reader = std::thread::spawn(move || {
             let mut got = Vec::new();
@@ -944,7 +1006,7 @@ mod tests {
         let packet = vec![0; 64 * 1024];
         let refused = (0..1000).find_map(|_| pending.write(fd, &packet).err());
         assert_eq!(refused, Some(Errno::ENOBUFS));
-        assert!(pending.0.len() <= defs::CONN_TX_BUF_SIZE);
+        assert!(pending.bytes.len() <= defs::CONN_TX_BUF_SIZE);
         drop(theirs);
         assert!(pending.flush(fd).is_err());
     }
@@ -1021,9 +1083,84 @@ mod tests {
             let last = write_out(&mut proxy);
             assert!(matches!(last.remove_proxy, ProxyRemoval::Deferred));
             assert_eq!(proxy.events() & EventSet::OUT, EventSet::empty());
-            drop(proxy);
+            // At once, not when the proxy goes.
             assert!(reader.join().unwrap() == sent, "reset: {reset}");
         }
+    }
+
+    /// A guest that only stops reading goes on sending, and gets its credit.
+    #[test]
+    fn a_guest_that_reads_no_more_goes_on_sending() {
+        let (mut proxy, theirs, mut sent) = proxy_with_bytes_left();
+        proxy.shut(uapi::VSOCK_FLAGS_SHUTDOWN_RCV);
+        for round in 0..20 {
+            let more = vec![round; 200_000];
+            let fd = proxy.fd.as_raw_fd();
+            let taken = proxy.pending.write(fd, &more).unwrap();
+            proxy.give_credit(taken, &mut ProxyUpdate::default());
+            sent.extend(&more);
+        }
+        let reader = read_all(theirs);
+        write_out(&mut proxy);
+        assert_eq!(proxy.tx_cnt.0 as usize, sent.len());
+        assert!((proxy.tx_cnt - proxy.last_tx_cnt_sent).0 < proxy.peer_buf_alloc / 2);
+        assert!(proxy.status == ProxyStatus::Connected);
+        let end = proxy.shut(SHUTDOWN_MASK);
+        assert!(matches!(end.remove_proxy, ProxyRemoval::Deferred));
+        assert!(reader.join().unwrap() == sent);
+    }
+
+    /// The credit for what is taken behind a shutdown of both sides comes, too.
+    #[test]
+    fn credit_comes_behind_a_shutdown() {
+        let (mut proxy, theirs, _) = proxy_with_bytes_left();
+        proxy.shut(uapi::VSOCK_FLAGS_SHUTDOWN_SEND);
+        let reader = read_all(theirs);
+        write_out(&mut proxy);
+        assert_eq!(proxy.tx_cnt.0 as usize, MANY);
+        assert_eq!(reader.join().unwrap().len(), MANY);
+    }
+
+    /// The host that ends its writing gets what is on its way, and then the end.
+    #[test]
+    fn a_host_that_writes_no_more_gets_the_rest() {
+        let (mut proxy, theirs, sent) = proxy_with_bytes_left();
+        theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        // (The guest has a buffer ready for what comes, which is the end.)
+        proxy.status = ProxyStatus::Closed;
+        let update = proxy.host_closed();
+        assert!(matches!(update.remove_proxy, ProxyRemoval::Keep));
+        assert_eq!(proxy.events(), EventSet::OUT);
+        let reader = read_all(theirs);
+        let last = write_out(&mut proxy);
+        assert!(matches!(last.remove_proxy, ProxyRemoval::Deferred));
+        assert!(proxy.status == ProxyStatus::Closed && last.signal_queue);
+        assert!(reader.join().unwrap() == sent);
+    }
+
+    /// All readers together have a limit, and what is dropped or taken counts no more.
+    #[test]
+    fn all_that_waits_is_bounded() {
+        static ALL: AtomicUsize = AtomicUsize::new(0);
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let ours = OwnedFd::from(ours);
+        set_nonblocking(&ours, 0);
+        let fd = ours.as_raw_fd();
+        let new = || Pending {
+            bytes: VecDeque::new(),
+            all: &ALL,
+        };
+        let mut one = new();
+        while one.is_empty() {
+            one.write(fd, &[1; 60_000]).unwrap();
+        }
+        assert_eq!(ALL.load(Ordering::Relaxed), one.bytes.len());
+        ALL.fetch_add(MAX_WAITING - one.bytes.len() - 5, Ordering::Relaxed);
+        assert_eq!(one.write(fd, &[1; 6]), Err(Errno::ENOBUFS));
+        assert_eq!(one.write(fd, &[1; 5]), Ok(0));
+        ALL.fetch_sub(MAX_WAITING - one.bytes.len(), Ordering::Relaxed);
+        drop(one);
+        assert_eq!(ALL.load(Ordering::Relaxed), 0);
     }
 
     /// The host that closes with bytes on their way: they are dropped, and the guest

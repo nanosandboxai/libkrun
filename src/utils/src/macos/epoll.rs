@@ -195,17 +195,25 @@ impl Epoll {
                         event.u64,
                     ));
                 }
-                let ret = unsafe {
-                    libc::kevent(
-                        self.queue,
-                        kevs.as_ptr() as *const libc::kevent,
-                        kevs.len() as i32,
-                        ptr::null_mut(),
-                        0,
-                        ptr::null(),
-                    )
-                };
-                assert_eq!(ret, 0);
+                for kev in &kevs {
+                    let Err(e) = self.change(kev) else {
+                        continue;
+                    };
+                    if e.raw_os_error() != Some(libc::EPIPE) {
+                        return Err(e);
+                    }
+                    // The peer has just left, and kqueue takes no write filter for
+                    // it. epoll would take it and report a hang-up: so does this
+                    // event, once.
+                    let mut gone = Kevent::new(
+                        fd as usize,
+                        libc::EVFILT_USER,
+                        libc::EV_ADD | libc::EV_ONESHOT,
+                        event.u64,
+                    );
+                    gone.0.fflags = libc::NOTE_TRIGGER;
+                    self.change(&gone)?;
+                }
             }
             ControlOperation::Delete => {
                 let mut kevs: Vec<Kevent> = Vec::new();
@@ -246,20 +254,29 @@ impl Epoll {
                 // One by one: kevent() stops at the first filter that is not
                 // registered, and would leave the ones behind it.
                 for kev in &kevs {
-                    let _ = unsafe {
-                        libc::kevent(
-                            self.queue,
-                            kev as *const Kevent as *const libc::kevent,
-                            1,
-                            ptr::null_mut(),
-                            0,
-                            ptr::null(),
-                        )
-                    };
+                    let _ = self.change(kev);
                 }
             }
         }
         Ok(())
+    }
+
+    fn change(&self, kev: &Kevent) -> io::Result<()> {
+        // SAFETY: one change to read, and no room for events.
+        let ret = unsafe {
+            libc::kevent(
+                self.queue,
+                kev as *const Kevent as *const libc::kevent,
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+            )
+        };
+        match ret {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
     }
 
     pub fn wait(
@@ -311,6 +328,9 @@ impl Epoll {
                 if kevs[i].0.flags & libc::EV_EOF != 0 {
                     events[i].events |= EventSet::HANG_UP.bits();
                 }
+            } else if kevs[i].0.filter == libc::EVFILT_USER {
+                // See `ctl`.
+                events[i].events = EventSet::HANG_UP.bits();
             } else if kevs[i].0.filter == libc::EVFILT_TIMER {
                 // No epoll equivalent; caller identifies timer by udata.
                 events[i].events = EventSet::empty().bits();
@@ -387,6 +407,30 @@ mod tests {
             .unwrap();
         let mut events = vec![EpollEvent::default(); 4];
         assert_eq!(epoll.wait(4, 0, &mut events).unwrap(), 0);
+    }
+
+    /// As with epoll: one can wait for it, and is told at once.
+    #[test]
+    fn a_peer_that_has_left_is_a_hang_up() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(theirs);
+        let mut ends = [0; 2];
+        // SAFETY: room for two descriptors, which are owned here from then on.
+        let (reads, writes) = unsafe {
+            assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+            (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1]))
+        };
+        drop(reads);
+        for fd in [ours.as_raw_fd(), writes.as_raw_fd()] {
+            let epoll = Epoll::new().unwrap();
+            let out = EpollEvent::new(EventSet::OUT, 7);
+            epoll.ctl(ControlOperation::Add, fd, &out).unwrap();
+            let mut events = vec![EpollEvent::default(); 4];
+            assert_eq!(epoll.wait(4, 0, &mut events).unwrap(), 1);
+            assert_eq!(events[0].data(), 7);
+            assert!(events[0].event_set().contains(EventSet::HANG_UP));
+        }
     }
 
     #[test]
