@@ -1098,6 +1098,9 @@ int reopen_fd(int fd, char *path, int flags)
         printf("Failed to open '%s': %s\n", path, strerror(errno));
         return -1;
     }
+    if (newfd == fd) {
+        return 0;
+    }
 
     close(fd);
     if (dup2(newfd, fd) < 0) {
@@ -1159,6 +1162,89 @@ int setup_redirects()
     closedir(ports_dir);
     return 0;
 }
+
+#if __linux__
+/*
+ * nanosandbox: descriptors 0-2 are always open. The kernel starts this init
+ * without any when its console is not there yet, as the host adds that while the
+ * guest boots. A pipe or a file opened later would get one of these numbers then,
+ * and be the workload's stdout: what was meant for it came out there, and what
+ * setup_redirects() opened was closed again.
+ */
+static void open_std_fds(void)
+{
+    int fd;
+
+    while ((fd = open("/dev/null", O_RDWR)) >= 0) {
+        if (fd > STDERR_FILENO) {
+            close(fd);
+            break;
+        }
+    }
+}
+
+/* How many console ports have a name by now. */
+static int named_ports(void)
+{
+    char path[512], name[64];
+    struct dirent *entry;
+    int count = 0;
+    DIR *dir = opendir("/sys/class/virtio-ports");
+
+    if (dir == NULL) {
+        return 0;
+    }
+    while ((entry = readdir(dir))) {
+        FILE *f;
+
+        snprintf(path, sizeof(path), "/sys/class/virtio-ports/%s/name",
+                 entry->d_name);
+        f = fopen(path, "r");
+        if (f == NULL) {
+            continue;
+        }
+        if (fgets(name, sizeof(name), f) != NULL && name[0] != '\n') {
+            count++;
+        }
+        fclose(f);
+    }
+    closedir(dir);
+    return count;
+}
+
+#define CONSOLE_PORTS_WAIT_MS 10000
+
+/*
+ * nanosandbox: wait for the KRUN_CONSOLE_PORTS ports with a name that the host has
+ * for this guest. It adds them while the guest boots; setup_redirects() passes over
+ * what is not there, and all that the workload says would be lost. The console was
+ * added before them: with `no_console`, descriptors 0-2 are that one from here on.
+ */
+static void wait_for_console_ports(bool no_console)
+{
+    const char *spec = getenv("KRUN_CONSOLE_PORTS");
+    int want = spec ? atoi(spec) : 0, waited = 0, fd;
+
+    while (named_ports() < want && waited < CONSOLE_PORTS_WAIT_MS) {
+        usleep(1000);
+        waited++;
+    }
+    unsetenv("KRUN_CONSOLE_PORTS");
+    if (no_console &&
+        (fd = open("/dev/console", O_RDWR | O_NOCTTY)) >= 0) {
+        dup2(fd, STDIN_FILENO);
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        if (fd > STDERR_FILENO) {
+            close(fd);
+        }
+    }
+    if (named_ports() < want) {
+        printf("nanosandbox: %d of %d console ports are there after %d ms\n",
+               named_ports(), want, waited);
+    }
+}
+#endif
 
 int is_virtiofs(const char *path)
 {
@@ -2646,6 +2732,11 @@ int main(int argc, char **argv)
         exit(-1);
     }
 #endif
+#if __linux__
+    bool no_console = fcntl(STDOUT_FILENO, F_GETFD) < 0;
+    // (Where the root has no /dev yet, again once it has.)
+    open_std_fds();
+#endif
     if (mount_filesystems() < 0) {
         printf("Couldn't mount filesystems, bailing out\n");
         // nanosandbox: without a code the host takes this for a success.
@@ -2654,6 +2745,8 @@ int main(int argc, char **argv)
     }
 
 #if __linux__
+    open_std_fds();
+    wait_for_console_ports(no_console);
     krun_root = clone_str(getenv("KRUN_BLOCK_ROOT_DEVICE"));
     if (krun_root) {
         if (mkdir("/newroot", 0755) < 0 && errno != EEXIST) {

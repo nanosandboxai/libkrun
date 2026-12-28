@@ -981,8 +981,9 @@ pub fn build_microvm(
     #[cfg(not(feature = "tee"))]
     attach_rng_device(&mut vmm, event_manager, intc.clone())?;
     let mut console_id = 0;
+    let mut named_ports = 0;
     if !vm_resources.disable_implicit_console {
-        attach_console_devices(
+        named_ports += attach_console_devices(
             &mut vmm,
             event_manager,
             intc.clone(),
@@ -994,7 +995,7 @@ pub fn build_microvm(
     }
 
     for console_cfg in vm_resources.virtio_consoles.iter() {
-        attach_console_devices(
+        named_ports += attach_console_devices(
             &mut vmm,
             event_manager,
             intc.clone(),
@@ -1078,6 +1079,15 @@ pub fn build_microvm(
     #[cfg(feature = "snd")]
     if vm_resources.snd_device {
         attach_snd_device(&mut vmm, intc.clone())?;
+    }
+
+    // nanosandbox: how many ports the init waits for. They are added while the guest
+    // boots already, on a busy host after its init has looked for them.
+    let ports = format!("KRUN_CONSOLE_PORTS={named_ports}");
+    let epilog = vm_resources.kernel_cmdline.epilog.as_deref().unwrap_or("");
+    let taken = vmm.kernel_cmdline.as_str().len() + epilog.len() + ports.len() + 3;
+    if named_ports > 0 && taken < arch::CMDLINE_MAX_SIZE {
+        vmm.kernel_cmdline.insert_str(ports)?;
     }
 
     if let Some(s) = &vm_resources.kernel_cmdline.epilog {
@@ -2140,6 +2150,7 @@ fn create_explicit_ports(
     Ok(ports)
 }
 
+/// Returns how many of its ports have a name.
 fn attach_console_devices(
     vmm: &mut Vmm,
     event_manager: &mut EventManager,
@@ -2147,7 +2158,7 @@ fn attach_console_devices(
     vm_resources: &VmResources,
     cfg: Option<&VirtioConsoleConfigMode>,
     id_number: u32,
-) -> std::result::Result<(), StartMicrovmError> {
+) -> std::result::Result<usize, StartMicrovmError> {
     use self::StartMicrovmError::*;
 
     let creating_implicit_console = cfg.is_none();
@@ -2163,6 +2174,7 @@ fn attach_console_devices(
         Some(VirtioConsoleConfigMode::Explicit(ports)) => create_explicit_ports(vmm, ports)?,
     };
 
+    let named = ports.iter().filter(|p| !p.name.is_empty()).count();
     let console = Arc::new(Mutex::new(devices::virtio::Console::new(ports).unwrap()));
 
     vmm.exit_observers.push(console.clone());
@@ -2179,7 +2191,7 @@ fn attach_console_devices(
     attach_mmio_device(vmm, format!("hvc{id_number}"), intc, console)
         .map_err(RegisterConsoleDevice)?;
 
-    Ok(())
+    Ok(named)
 }
 
 #[cfg(feature = "net")]
