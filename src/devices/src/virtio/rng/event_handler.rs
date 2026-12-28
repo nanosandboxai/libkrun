@@ -57,12 +57,13 @@ impl Subscriber for Rng {
     fn process(&mut self, event: &EpollEvent, event_manager: &mut EventManager) {
         let source = event.fd();
         let activate_evt = self.activate_evt.as_raw_fd();
-        if source == activate_evt {
-            self.handle_activate_event(event_manager);
-        } else if self.is_activated() {
+        // The guest can have reset the device since: it has no queues then.
+        if self.is_activated() {
             let req = self.queue_event(REQ_INDEX).as_raw_fd();
             if source == req {
                 self.handle_req_event(event);
+            } else if source == activate_evt {
+                self.handle_activate_event(event_manager);
             } else {
                 warn!("Unexpected rng event received: {source:?}")
             }

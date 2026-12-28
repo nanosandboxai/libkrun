@@ -151,8 +151,67 @@ impl VirtioDevice for Rng {
     }
 
     fn reset(&mut self) -> bool {
-        self.queues = None;
+        // As the balloon: nothing of what was before is left for the event loop.
+        if let Some(queues) = self.queues.take() {
+            for queue in queues {
+                while queue.event.read().is_ok() {}
+            }
+        }
+        while self.activate_evt.read().is_ok() {}
         self.device_state = DeviceState::Inactive;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd;
+    #[cfg(windows)]
+    use utils::windows::AsRawFd;
+
+    use polly::event_manager::{EventManager, Subscriber};
+    use utils::epoll::{EpollEvent, EventSet};
+    use utils::eventfd::EFD_NONBLOCK;
+    use vm_memory::GuestAddress;
+
+    use super::*;
+    use crate::legacy::DummyIrqChip;
+    use crate::virtio::Queue;
+
+    fn activate(rng: &mut Rng, event: &Arc<EventFd>) {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
+        let queue = Queue::new(defs::QUEUE_CONFIG[REQ_INDEX].size);
+        let queues = vec![DeviceQueue::new(queue, event.clone())];
+        let interrupt = InterruptTransport::new(DummyIrqChip::new().into(), "rng".into()).unwrap();
+        rng.activate(mem, interrupt, queues).unwrap();
+    }
+
+    /// The guest resets the device (a shutdown does) before the event loop has seen that
+    /// it was activated.
+    #[test]
+    fn test_reset_before_the_activation_event() {
+        let rng = Arc::new(Mutex::new(Rng::new().unwrap()));
+        let mut manager = EventManager::new().unwrap();
+        manager.add_subscriber(rng.clone()).unwrap();
+        let event = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+
+        activate(&mut rng.lock().unwrap(), &event);
+        event.write(1).unwrap();
+        assert!(rng.lock().unwrap().reset());
+        // The loop may hold the event already, behind another one that takes long.
+        let fd = rng.lock().unwrap().activate_evt.as_raw_fd();
+        let held = EpollEvent::new(EventSet::IN, fd as u64);
+        rng.lock().unwrap().process(&held, &mut manager);
+        assert_eq!(manager.run_with_timeout(0).unwrap(), 0, "nothing is left");
+
+        // Activated again, it works.
+        activate(&mut rng.lock().unwrap(), &event);
+        assert_eq!(manager.run_with_timeout(5000).unwrap(), 1);
+        event.write(1).unwrap();
+        assert_eq!(manager.run_with_timeout(5000).unwrap(), 1);
+        assert_eq!(manager.run_with_timeout(0).unwrap(), 0);
     }
 }
