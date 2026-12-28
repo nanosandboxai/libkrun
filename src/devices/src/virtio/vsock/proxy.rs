@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::os::fd::OwnedFd;
 use std::os::unix::io::{AsRawFd, RawFd};
+use std::time::Instant;
 
 use super::muxer::MuxerRx;
 use super::packet::{TsiAcceptReq, TsiConnectReq, TsiListenReq, TsiSendtoAddr, VsockPacket};
@@ -60,6 +61,8 @@ pub struct ProxyUpdate {
     pub new_proxy: Option<(u32, OwnedFd, AddressFamily, NewProxyType)>,
     pub push_accept: Option<(u64, u64)>,
     pub push_credit_req: Option<MuxerRx>,
+    /// More waits for readers of the host than may.
+    pub make_room: bool,
 }
 
 impl fmt::Display for ProxyError {
@@ -96,5 +99,13 @@ pub trait Proxy: Send + AsRawFd {
         ProxyUpdate::default()
     }
     fn release(&mut self) -> ProxyUpdate;
+    /// Since when a reader of the host has taken nothing of what waits for it.
+    fn stuck_since(&self) -> Option<Instant> {
+        None
+    }
+    /// End the connection, whatever waits.
+    fn give_up(&mut self) -> ProxyUpdate {
+        ProxyUpdate::default()
+    }
     fn process_event(&mut self, evset: EventSet) -> ProxyUpdate;
 }

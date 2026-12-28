@@ -2209,6 +2209,8 @@ fn attach_unixsock_vsock_device(
         .add_subscriber(unix_vsock.clone())
         .map_err(RegisterEvent)?;
 
+    vmm.exit_observers.push(unix_vsock.clone());
+
     let id = String::from(unix_vsock.lock().unwrap().id());
 
     // The device mutex mustn't be locked here otherwise it will deadlock.

@@ -650,9 +650,31 @@ impl VsockMuxer {
         }
     }
 
+    /// Too much waits for readers of the host: end the connections whose reader has
+    /// taken nothing for the longest time, until it is no more.
+    fn make_room(&self) {
+        let proxies = self.proxy_map.read().unwrap();
+        while super::unix::too_much_waits() {
+            let Some(id) = super::unix::stuck_longest(&proxies) else {
+                return;
+            };
+            warn!("too much waits for the host: ending connection {id}");
+            let mut proxy = proxies[&id].lock().unwrap();
+            let update = self.poll_locked(proxy.give_up());
+            drop(proxy);
+            self.process_proxy_update(id, update);
+        }
+    }
+
+    /// See [`super::unix::wait_for_readers`].
+    pub(crate) fn wait_for_readers(&self) {
+        super::unix::wait_for_readers(std::time::Duration::from_secs(2));
+    }
+
     fn process_stream_rw(&self, pkt: &VsockPacket) {
         debug!("OP_RW");
         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
+        let mut make_room = false;
         if let Some(proxy_lock) = self.proxy_map.read().unwrap().get(&id) {
             debug!(
                 "allowing OP_RW: src={} dst={}",
@@ -661,6 +683,7 @@ impl VsockMuxer {
             );
             let mut proxy = proxy_lock.lock().unwrap();
             let update = proxy.sendmsg(pkt);
+            make_room = update.make_room;
             self.process_proxy_update(id, update);
         } else {
             debug!("invalid OP_RW for {}, sending reset", pkt.src_port());
@@ -685,6 +708,9 @@ impl VsockMuxer {
                 peer_port: pkt.src_port(),
             };
             push_packet(self.cid, rx, &self.rxq, queue, mem);
+        }
+        if make_room {
+            self.make_room();
         }
     }
 

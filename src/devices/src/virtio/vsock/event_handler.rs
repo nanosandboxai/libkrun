@@ -11,7 +11,7 @@ use polly::event_manager::{EventManager, Subscriber};
 use utils::epoll::{EpollEvent, EventSet};
 
 use super::device::{Vsock, EVQ_INDEX, RXQ_INDEX, TXQ_INDEX};
-use crate::virtio::VirtioDevice;
+use crate::virtio::{VirtioDevice, VmmExitObserver};
 
 impl Vsock {
     pub(crate) fn handle_rxq_event(&mut self, event: &EpollEvent) -> bool {
@@ -114,6 +114,16 @@ impl Vsock {
             .unwrap_or_else(|e| {
                 error!("Failed to unregister vsock activate evt: {e:?}");
             })
+    }
+}
+
+impl VmmExitObserver for Vsock {
+    /// What the guest sent before it ended still goes to who reads it.
+    fn on_vmm_exit(&mut self) {
+        if self.is_activated() {
+            self.process_stream_tx();
+            self.muxer.wait_for_readers();
+        }
     }
 }
 
