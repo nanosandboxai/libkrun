@@ -53,6 +53,14 @@ pub enum NewProxyType {
     Unix,
 }
 
+/// The answer of [`Proxy::check`]. (There is one at a time: its size is no matter.)
+#[allow(clippy::large_enum_variant)]
+pub enum Checked {
+    Over,
+    Again,
+    End(ProxyUpdate),
+}
+
 #[derive(Default)]
 pub struct ProxyUpdate {
     pub signal_queue: bool,
@@ -63,6 +71,8 @@ pub struct ProxyUpdate {
     pub push_credit_req: Option<MuxerRx>,
     /// More waits for readers of the host than may.
     pub make_room: bool,
+    /// The proxy is to be asked later ([`Proxy::check`]).
+    pub check_later: bool,
 }
 
 impl fmt::Display for ProxyError {
@@ -99,9 +109,14 @@ pub trait Proxy: Send + AsRawFd {
         ProxyUpdate::default()
     }
     fn release(&mut self) -> ProxyUpdate;
-    /// Since when a reader of the host has taken nothing of what waits for it.
-    fn stuck_since(&self) -> Option<Instant> {
+    /// Since when a reader of the host has taken nothing of what waits for it, and how
+    /// much that is.
+    fn stuck(&self) -> Option<(Instant, usize)> {
         None
+    }
+    /// Asked every second from `check_later` on, until it is `Over`.
+    fn check(&mut self, _now: Instant) -> Checked {
+        Checked::Over
     }
     /// End the connection, whatever waits.
     fn give_up(&mut self) -> ProxyUpdate {

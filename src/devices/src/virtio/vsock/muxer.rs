@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::os::unix::io::RawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use super::super::Queue as VirtQueue;
 use super::defs;
@@ -10,7 +11,7 @@ use super::muxer_rxq::{rx_to_pkt, MuxerRxQ};
 use super::muxer_thread::MuxerThread;
 use super::packet::{TsiConnectReq, TsiGetnameRsp, VsockPacket};
 use super::proxy::{Proxy, ProxyRemoval, ProxyStatus, ProxyUpdate};
-use super::reaper::ReaperThread;
+use super::reaper::{Later, ReaperThread};
 #[cfg(target_os = "macos")]
 use super::timesync::TimesyncThread;
 use super::tsi_dgram::TsiDgramProxy;
@@ -105,7 +106,7 @@ pub struct VsockMuxer {
     epoll: Epoll,
     interrupt: Option<InterruptTransport>,
     proxy_map: ProxyMap,
-    reaper_sender: Option<Sender<u64>>,
+    reaper_sender: Option<Sender<Later>>,
     unix_ipc_port_map: Option<HashMap<u32, (PathBuf, bool)>>,
     tsi_flags: TsiFlags,
 }
@@ -165,7 +166,8 @@ impl VsockMuxer {
         thread.run();
 
         self.reaper_sender = Some(sender);
-        let reaper = ReaperThread::new(receiver, self.proxy_map.clone());
+        let (proxies, epoll) = (self.proxy_map.clone(), self.epoll.clone());
+        let reaper = ReaperThread::new(receiver, proxies, epoll, interrupt);
         reaper.run();
     }
 
@@ -244,6 +246,10 @@ impl VsockMuxer {
             self.update_polling(polling.0, polling.1, polling.2);
         }
 
+        if let Some(reaper_sender) = self.reaper_sender.as_ref().filter(|_| update.check_later) {
+            let _ = reaper_sender.send(Later::Check(id));
+        }
+
         match update.remove_proxy {
             ProxyRemoval::Keep => {}
             ProxyRemoval::Immediate => {
@@ -253,7 +259,7 @@ impl VsockMuxer {
             ProxyRemoval::Deferred => {
                 info!("deferring proxy removal: {id}");
                 if let Some(reaper_sender) = &self.reaper_sender {
-                    if reaper_sender.send(id).is_err() {
+                    if reaper_sender.send(Later::Remove(id)).is_err() {
                         self.proxy_map.write().unwrap().remove(&id);
                     }
                 }
@@ -650,12 +656,12 @@ impl VsockMuxer {
         }
     }
 
-    /// Too much waits for readers of the host: end the connections whose reader has
-    /// taken nothing for the longest time, until it is no more.
+    /// Too much waits for readers of the host: end the connections of those that are
+    /// stuck ([`super::unix::most_stuck`]), until it is no more.
     fn make_room(&self) {
         let proxies = self.proxy_map.read().unwrap();
         while super::unix::too_much_waits() {
-            let Some(id) = super::unix::stuck_longest(&proxies) else {
+            let Some(id) = super::unix::most_stuck(&proxies, Instant::now()) else {
                 return;
             };
             warn!("too much waits for the host: ending connection {id}");
@@ -668,7 +674,7 @@ impl VsockMuxer {
 
     /// See [`super::unix::wait_for_readers`].
     pub(crate) fn wait_for_readers(&self) {
-        super::unix::wait_for_readers(std::time::Duration::from_secs(2));
+        super::unix::wait_for_readers();
     }
 
     fn process_stream_rw(&self, pkt: &VsockPacket) {

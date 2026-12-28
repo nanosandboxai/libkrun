@@ -3,24 +3,47 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::proxy::Proxy;
+use super::proxy::{Checked, Proxy};
+use crate::virtio::InterruptTransport;
 use crossbeam_channel::Receiver;
+use utils::epoll::{ControlOperation, Epoll, EpollEvent};
 
 pub type ProxyMap = Arc<RwLock<HashMap<u64, Mutex<Box<dyn Proxy>>>>>;
 const TIMEOUT: Duration = Duration::new(5, 0);
+const CHECK: Duration = Duration::from_secs(1);
+
+/// What is to be done with a proxy later.
+pub enum Later {
+    /// Remove it.
+    Remove(u64),
+    /// Ask it ([`Proxy::check`]).
+    Check(u64),
+}
 
 pub struct ReaperThread {
-    receiver: Receiver<u64>,
+    receiver: Receiver<Later>,
     proxy_map: ProxyMap,
     released_map: HashMap<u64, Instant>,
+    /// Those to ask, and when next.
+    checks: HashMap<u64, Instant>,
+    epoll: Epoll,
+    interrupt: InterruptTransport,
 }
 
 impl ReaperThread {
-    pub fn new(receiver: Receiver<u64>, proxy_map: ProxyMap) -> Self {
+    pub fn new(
+        receiver: Receiver<Later>,
+        proxy_map: ProxyMap,
+        epoll: Epoll,
+        interrupt: InterruptTransport,
+    ) -> Self {
         Self {
             receiver,
             proxy_map,
             released_map: HashMap::new(),
+            checks: HashMap::new(),
+            epoll,
+            interrupt,
         }
     }
 
@@ -56,11 +79,48 @@ impl ReaperThread {
         timeout
     }
 
+    /// Ask those whose time has come. Returns how long the next one has.
+    fn ask(&mut self) -> Duration {
+        let now = Instant::now();
+        let due = self.checks.iter().filter(|(_, at)| **at <= now);
+        for id in due.map(|(id, _)| *id).collect::<Vec<_>>() {
+            let proxies = self.proxy_map.read().unwrap();
+            let checked = proxies.get(&id).map_or(Checked::Over, |proxy| {
+                let mut proxy = proxy.lock().unwrap();
+                let checked = proxy.check(now);
+                if matches!(checked, Checked::End(_)) {
+                    // (While it is locked, as everywhere.)
+                    let (fd, none) = (proxy.as_raw_fd(), EpollEvent::default());
+                    let _ = self.epoll.ctl(ControlOperation::Delete, fd, &none);
+                }
+                checked
+            });
+            drop(proxies);
+            match checked {
+                Checked::Again => drop(self.checks.insert(id, now + CHECK)),
+                Checked::Over => drop(self.checks.remove(&id)),
+                Checked::End(update) => {
+                    self.checks.remove(&id);
+                    self.released_map.insert(id, now);
+                    if update.signal_queue {
+                        self.interrupt.signal_used_queue();
+                    }
+                }
+            }
+        }
+        let next = self.checks.values().min();
+        next.map_or(Duration::MAX, |at| at.saturating_duration_since(now))
+    }
+
     fn work(&mut self) {
         loop {
-            let timeout = self.check_expiration();
-            if let Ok(id) = self.receiver.recv_timeout(timeout) {
-                self.released_map.insert(id, Instant::now());
+            let timeout = self.ask().min(self.check_expiration());
+            match self.receiver.recv_timeout(timeout) {
+                Ok(Later::Remove(id)) => drop(self.released_map.insert(id, Instant::now())),
+                Ok(Later::Check(id)) => {
+                    self.checks.entry(id).or_insert(Instant::now() + CHECK);
+                }
+                Err(_) => {}
             }
         }
     }

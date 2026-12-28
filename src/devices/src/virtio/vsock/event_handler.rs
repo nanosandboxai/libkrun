@@ -121,7 +121,7 @@ impl VmmExitObserver for Vsock {
     /// What the guest sent before it ended still goes to who reads it.
     fn on_vmm_exit(&mut self) {
         if self.is_activated() {
-            self.process_stream_tx();
+            self.process_last_tx();
             self.muxer.wait_for_readers();
         }
     }

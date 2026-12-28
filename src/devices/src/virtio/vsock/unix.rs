@@ -24,7 +24,7 @@ use super::super::Queue as VirtQueue;
 use super::muxer::{push_packet, MuxerRx};
 use super::muxer_rxq::MuxerRxQ;
 use super::packet::{TsiAcceptReq, TsiConnectReq, TsiListenReq, TsiSendtoAddr, VsockPacket};
-use super::proxy::{NewProxyType, Proxy, ProxyError, ProxyStatus, ProxyUpdate};
+use super::proxy::{Checked, NewProxyType, Proxy, ProxyError, ProxyStatus, ProxyUpdate};
 use utils::epoll::EventSet;
 
 use vm_memory::GuestMemoryMmap;
@@ -35,8 +35,8 @@ const SHUTDOWN_MASK: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SH
 /// socket may stop for as long as it likes, so a write never waits for it: that
 /// would hold up the event loop, and with it every other connection. The guest gets
 /// its credit back only as the bytes are taken, which bounds what is kept here. All
-/// connections together keep at most [`MAX_WAITING`]: beyond it the one that has been
-/// stuck longest is ended ([`Proxy::stuck_since`]).
+/// connections together keep at most [`MAX_WAITING`]: beyond it one that is stuck
+/// is ended ([`most_stuck`]).
 struct Pending {
     bytes: VecDeque<u8>,
     /// What all of them keep.
@@ -47,13 +47,27 @@ struct Pending {
 const MAX_WAITING: usize = 256 * 1024 * 1024;
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 
-/// The connection whose reader has taken nothing for the longest time.
-pub(super) fn stuck_longest(proxies: &HashMap<u64, Mutex<Box<dyn Proxy>>>) -> Option<u64> {
-    let stuck = proxies.iter().filter_map(|(id, proxy)| {
-        let since = proxy.lock().unwrap().stuck_since()?;
-        Some((since, *id))
+/// How long a guest may leave unread what a host that is gone wrote.
+const UNREAD: Duration = Duration::from_secs(5);
+
+/// A reader that has taken nothing for so long is stuck, not slow.
+const STUCK: Duration = Duration::from_secs(3);
+
+/// The connection to end when too much waits: of those whose reader is stuck the one
+/// that holds most, else the one whose reader has taken nothing for longest.
+pub(super) fn most_stuck(
+    proxies: &HashMap<u64, Mutex<Box<dyn Proxy>>>,
+    now: Instant,
+) -> Option<u64> {
+    let all = proxies.iter().filter_map(|(id, proxy)| {
+        let (since, holds) = proxy.lock().unwrap().stuck()?;
+        Some((*id, now.saturating_duration_since(since), holds))
     });
-    stuck.min().map(|(_, id)| id)
+    let one = all.max_by_key(|(_, stuck, holds)| match *stuck >= STUCK {
+        true => (true, *holds, *stuck),
+        false => (false, 0, *stuck),
+    });
+    one.map(|(id, _, _)| id)
 }
 
 /// Whether more waits than [`MAX_WAITING`].
@@ -62,14 +76,15 @@ pub(super) fn too_much_waits() -> bool {
 }
 
 /// Before the VM ends, which a guest does behind its last output: let the hosts'
-/// readers take what waits for them, for as long as they do.
-pub(super) fn wait_for_readers(patience: Duration) {
-    wait_until_taken(&WAITING, patience);
+/// readers take what waits for them: for as long as they do, but not for ever.
+pub(super) fn wait_for_readers() {
+    wait_until_taken(&WAITING, Duration::from_secs(2), Duration::from_secs(10));
 }
 
-fn wait_until_taken(all: &AtomicUsize, patience: Duration) {
-    let (mut left, mut since) = (all.load(Ordering::Relaxed), Instant::now());
-    while left > 0 && since.elapsed() < patience {
+fn wait_until_taken(all: &AtomicUsize, patience: Duration, limit: Duration) {
+    let began = Instant::now();
+    let (mut left, mut since) = (all.load(Ordering::Relaxed), began);
+    while left > 0 && since.elapsed() < patience && began.elapsed() < limit {
         std::thread::sleep(Duration::from_millis(2));
         let now = all.load(Ordering::Relaxed);
         if now != left {
@@ -185,6 +200,8 @@ pub struct UnixProxy {
     /// The host's peer is gone. What it wrote before is still read for the guest, and
     /// what the guest sends goes nowhere until it learns of it.
     host_left: bool,
+    /// When the guest last read something of the host's.
+    read: Instant,
     /// Bytes of the guest that the host socket took.
     tx_cnt: Wrapping<u32>,
     last_tx_cnt_sent: Wrapping<u32>,
@@ -270,6 +287,7 @@ impl UnixProxy {
             then: Then::GoOn,
             stuck: Instant::now(),
             host_left: false,
+            read: Instant::now(),
             tx_cnt: Wrapping(0),
             last_tx_cnt_sent: Wrapping(0),
             push_cnt: Wrapping(0),
@@ -307,6 +325,7 @@ impl UnixProxy {
             then: Then::GoOn,
             stuck: Instant::now(),
             host_left: false,
+            read: Instant::now(),
             tx_cnt: Wrapping(0),
             last_tx_cnt_sent: Wrapping(0),
             peer_buf_alloc: 0,
@@ -338,7 +357,10 @@ impl UnixProxy {
         }
         if !self.pending.is_empty() {
             events |= EventSet::OUT;
-        } else if self.status == ProxyStatus::Connected && !self.guest_reads() {
+        } else if !self.host_left
+            && (self.status == ProxyStatus::WaitingCreditUpdate
+                || self.status == ProxyStatus::Connected && !self.guest_reads())
+        {
             // Only for the hang-up of a host that leaves.
             events |= EventSet::OUT | EventSet::EDGE_TRIGGERED;
         }
@@ -406,11 +428,14 @@ impl UnixProxy {
             return self.end(why);
         }
         self.host_left = true;
+        self.read = Instant::now();
         self.then = Then::GoOn;
         let dropped = std::mem::take(&mut self.pending).bytes.len();
         let mut update = ProxyUpdate::default();
         self.give_credit(dropped, &mut update);
         update.polling = self.poll();
+        // The guest is told once it has read the rest, or does not read it.
+        update.check_later = true;
         update
     }
 
@@ -830,6 +855,9 @@ impl Proxy for UnixProxy {
             pkt.fwd_cnt()
         );
         self.peer_buf_alloc = pkt.buf_alloc();
+        if self.peer_fwd_cnt != Wrapping(pkt.fwd_cnt()) {
+            self.read = Instant::now();
+        }
         self.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
 
         if self.status != ProxyStatus::Closed {
@@ -903,8 +931,20 @@ impl Proxy for UnixProxy {
         update
     }
 
-    fn stuck_since(&self) -> Option<Instant> {
-        (!self.pending.is_empty()).then_some(self.stuck)
+    fn stuck(&self) -> Option<(Instant, usize)> {
+        let holds = self.pending.bytes.len();
+        (holds > 0).then_some((self.stuck, holds))
+    }
+
+    fn check(&mut self, now: Instant) -> Checked {
+        if !self.host_left || self.status == ProxyStatus::Closed {
+            return Checked::Over;
+        }
+        // It may send, and would go on without ever knowing.
+        match now.saturating_duration_since(self.read) >= UNREAD {
+            true => Checked::End(self.end(Errno::EPIPE)),
+            false => Checked::Again,
+        }
     }
 
     fn give_up(&mut self) -> ProxyUpdate {
@@ -938,6 +978,9 @@ impl Proxy for UnixProxy {
             if self.status == ProxyStatus::Connected && self.guest_reads() {
                 let (signal_queue, wait_credit) = self.recv_pkt();
                 update.signal_queue |= signal_queue;
+                if signal_queue {
+                    self.read = Instant::now();
+                }
 
                 if wait_credit && self.status != ProxyStatus::WaitingCreditUpdate {
                     self.status = ProxyStatus::WaitingCreditUpdate;
@@ -1341,8 +1384,9 @@ mod tests {
         assert_eq!(waits, one.bytes.len());
         // Nobody takes it.
         let began = Instant::now();
-        wait_until_taken(&ALL, Duration::from_millis(200));
-        assert!(began.elapsed() >= Duration::from_millis(200));
+        let (short, long) = (Duration::from_millis(200), Duration::from_secs(60));
+        wait_until_taken(&ALL, short, long);
+        assert!(began.elapsed() >= short);
         // A slow reader does, for longer than the patience.
         one.write(ours.as_raw_fd(), &[1; 300_000]).unwrap();
         sent += 300_000;
@@ -1362,7 +1406,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
-        wait_until_taken(&ALL, Duration::from_millis(200));
+        // Not for longer than the limit, however it goes on.
+        let began = Instant::now();
+        wait_until_taken(&ALL, short, Duration::from_millis(100));
+        assert!(began.elapsed() < short && ALL.load(Ordering::Relaxed) > 0);
+        wait_until_taken(&ALL, short, long);
         assert_eq!(ALL.load(Ordering::Relaxed), 0);
         writer.join().unwrap();
         assert_eq!(reader.join().unwrap(), sent);
@@ -1373,31 +1421,95 @@ mod tests {
         assert_eq!(ALL.load(Ordering::Relaxed), 0);
     }
 
-    /// The one to end when too much waits: whose reader has done nothing for longest.
+    /// The one to end when too much waits. A slow reader is none, and neither is one of
+    /// many small ones while a stuck one holds more.
     #[test]
-    fn a_reader_that_goes_on_is_not_the_stuck_one() {
-        let (mut first, mut reads, _) = proxy_with_bytes_left();
-        let (second, _stuck, _) = proxy_with_bytes_left();
-        assert!(first.stuck_since().unwrap() < second.stuck_since().unwrap());
+    fn the_one_that_is_ended_is_stuck_and_holds_most() {
+        let of = |proxy: UnixProxy| Mutex::new(Box::new(proxy) as Box<dyn Proxy>);
+        let holding = |bytes: usize| {
+            let (mut proxy, theirs, _) = proxy_with_bytes_left();
+            proxy.send_on(&vec![0; bytes]);
+            (proxy, theirs)
+        };
+        let (mut reads, mut taken, _) = proxy_with_bytes_left();
+        let ((old, _a), (large, _b), (small, _c)) = (holding(0), holding(2 << 20), holding(9));
+        let last = [&old, &large, &small].map(|p| p.stuck);
+        let last = last.into_iter().max().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
         // (How much has to be read before the socket takes more is the system's.)
-        let before = first.stuck_since();
-        while first.stuck_since() == before {
-            reads.read_exact(&mut [0; 1000]).unwrap();
-            first.process_event(EventSet::OUT);
+        let before = reads.stuck;
+        while reads.stuck == before {
+            taken.read_exact(&mut [0; 1000]).unwrap();
+            reads.process_event(EventSet::OUT);
         }
-        assert!(first.stuck_since().unwrap() > second.stuck_since().unwrap());
+        reads.send_on(&vec![0; 4 << 20]);
+        assert!(!reads.pending.is_empty());
+        let (first, goes_on) = (old.stuck, reads.stuck);
         let (idle, _theirs) = proxy_that_waits_for_nothing();
-        assert!(idle.stuck_since().is_none());
-        let id = |n: u64| n;
-        let map: HashMap<u64, Mutex<Box<dyn Proxy>>> = HashMap::from([
-            (id(1), Mutex::new(Box::new(first) as Box<dyn Proxy>)),
-            (id(2), Mutex::new(Box::new(second) as _)),
-            (id(3), Mutex::new(Box::new(idle) as _)),
-        ]);
-        assert_eq!(stuck_longest(&map), Some(2));
+        assert!(idle.stuck().is_none());
+        let all = [reads, old, large, small, idle];
+        let map: HashMap<u64, Mutex<Box<dyn Proxy>>> = (0..).zip(all.map(of)).collect();
+        // None is stuck yet: the one that waits longest.
+        assert_eq!(most_stuck(&map, first + Duration::from_millis(1)), Some(1));
+        assert_eq!(most_stuck(&map, last + STUCK), Some(2));
         let update = map[&2].lock().unwrap().give_up();
         assert!(matches!(update.remove_proxy, ProxyRemoval::Deferred));
-        assert_eq!(stuck_longest(&map), Some(1));
+        assert_ne!(most_stuck(&map, last + STUCK), Some(0));
+        assert_eq!(most_stuck(&map, goes_on + STUCK), Some(0));
+    }
+
+    /// A guest that does not read what a host wrote that is gone is told all the same.
+    #[test]
+    fn a_guest_that_does_not_read_is_told_after_a_while() {
+        let (mut proxy, theirs) = proxy_that_waits_for_nothing();
+        proxy.status = ProxyStatus::WaitingCreditUpdate;
+        assert_eq!(proxy.events(), EventSet::OUT | EventSet::EDGE_TRIGGERED);
+        assert!(matches!(proxy.check(Instant::now()), Checked::Over));
+        drop(theirs);
+        let update = proxy.process_event(EventSet::OUT | EventSet::HANG_UP);
+        assert!(update.check_later && proxy.events().is_empty());
+        let told = |proxy: &UnixProxy| proxy.rxq.lock().unwrap().len();
+        let (left, before) = (proxy.read, told(&proxy));
+        assert!(matches!(proxy.check(left + UNREAD / 2), Checked::Again));
+        // One that reads, however slowly, has more time.
+        proxy.read = left + UNREAD;
+        assert!(matches!(proxy.check(left + UNREAD * 3 / 2), Checked::Again));
+        assert_eq!(told(&proxy), before);
+        let Checked::End(update) = proxy.check(left + UNREAD * 2) else {
+            panic!("not told");
+        };
+        assert!(update.signal_queue && proxy.status == ProxyStatus::Closed);
+        assert_eq!(told(&proxy), before + 1);
+        assert!(matches!(proxy.check(left + UNREAD * 9), Checked::Over));
+    }
+
+    /// It is the reaper that asks.
+    #[test]
+    fn the_reaper_tells_a_guest_that_does_not_read() {
+        use super::super::reaper::{Later, ReaperThread};
+        use crate::legacy::DummyIrqChip;
+        use crate::virtio::InterruptTransport;
+        let (mut proxy, theirs) = proxy_that_waits_for_nothing();
+        proxy.status = ProxyStatus::WaitingCreditUpdate;
+        drop(theirs);
+        proxy.process_event(EventSet::HANG_UP);
+        proxy.read = Instant::now().checked_sub(UNREAD).unwrap();
+        let map = HashMap::from([(1, Mutex::new(Box::new(proxy) as Box<dyn Proxy>))]);
+        let map = Arc::new(std::sync::RwLock::new(map));
+        let irq = InterruptTransport::new(DummyIrqChip::new().into(), "vsock".into()).unwrap();
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let epoll = utils::epoll::Epoll::new().unwrap();
+        ReaperThread::new(receiver, map.clone(), epoll, irq).run();
+        sender.send(Later::Check(1)).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let closed = |map: &HashMap<u64, Mutex<Box<dyn Proxy>>>| {
+            let proxy = map.get(&1);
+            proxy.is_none_or(|p| p.lock().unwrap().status() == ProxyStatus::Closed)
+        };
+        while !closed(&map.read().unwrap()) {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Nothing is polled any more, or its end would be reported without pause.

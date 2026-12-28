@@ -11,6 +11,7 @@ use super::proxy::{NewProxyType, Proxy, ProxyRemoval, ProxyUpdate};
 use super::tsi_stream::TsiStreamProxy;
 
 use crate::virtio::vsock::defs;
+use crate::virtio::vsock::reaper::Later;
 use crate::virtio::vsock::unix::{UnixAcceptorProxy, UnixProxy};
 use crate::virtio::InterruptTransport;
 use crossbeam_channel::Sender;
@@ -26,7 +27,7 @@ pub struct MuxerThread {
     mem: GuestMemoryMmap,
     queue: Arc<Mutex<VirtQueue>>,
     interrupt: InterruptTransport,
-    reaper_sender: Sender<u64>,
+    reaper_sender: Sender<Later>,
     unix_ipc_port_map: HashMap<u32, (PathBuf, bool)>,
 }
 
@@ -40,7 +41,7 @@ impl MuxerThread {
         mem: GuestMemoryMmap,
         queue: Arc<Mutex<VirtQueue>>,
         interrupt: InterruptTransport,
-        reaper_sender: Sender<u64>,
+        reaper_sender: Sender<Later>,
         unix_ipc_port_map: HashMap<u32, (PathBuf, bool)>,
     ) -> Self {
         MuxerThread {
@@ -90,6 +91,10 @@ impl MuxerThread {
             self.send_credit_request(credit_rx);
         }
 
+        if update.check_later {
+            let _ = self.reaper_sender.send(Later::Check(id));
+        }
+
         match update.remove_proxy {
             ProxyRemoval::Keep => {}
             ProxyRemoval::Immediate => {
@@ -98,7 +103,7 @@ impl MuxerThread {
             }
             ProxyRemoval::Deferred => {
                 warn!("deferring proxy removal: {id}");
-                if self.reaper_sender.send(id).is_err() {
+                if self.reaper_sender.send(Later::Remove(id)).is_err() {
                     self.proxy_map.write().unwrap().remove(&id);
                 }
             }

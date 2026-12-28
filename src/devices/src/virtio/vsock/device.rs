@@ -129,6 +129,20 @@ impl Vsock {
     /// Walk the driver-provided TX queue buffers, package them up as vsock packets, and process
     /// them. Return `true` if descriptors have been added to the used ring, and `false` otherwise.
     pub fn process_stream_tx(&mut self) -> bool {
+        self.process_some_tx(usize::MAX)
+    }
+
+    /// What is in the TX queue now, but no more than it holds at once: a guest that goes
+    /// on filling it would be never done with.
+    pub(crate) fn process_last_tx(&mut self) {
+        let len = self
+            .queue_tx
+            .as_ref()
+            .map(|q| q.lock().unwrap().actual_size());
+        self.process_some_tx(len.unwrap_or_default().into());
+    }
+
+    fn process_some_tx(&mut self, max: usize) -> bool {
         debug!("process_stream_tx()");
         let mem = match self.device_state {
             DeviceState::Activated(ref mem, _) => mem,
@@ -143,7 +157,10 @@ impl Vsock {
             .as_ref()
             .expect("queue_tx should exist when activated");
         let mut queue_tx = queue_tx.lock().unwrap();
-        while let Some(head) = queue_tx.pop(mem) {
+        for _ in 0..max {
+            let Some(head) = queue_tx.pop(mem) else {
+                break;
+            };
             let pkt = match VsockPacket::from_tx_virtq_head(&head) {
                 Ok(pkt) => pkt,
                 Err(e) => {
@@ -275,5 +292,54 @@ impl VirtioDevice for Vsock {
 
     fn is_activated(&self) -> bool {
         self.device_state.is_activated()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::queue::tests::VirtQueue as Rings;
+    use super::*;
+    use crate::legacy::DummyIrqChip;
+    use crate::virtio::InterruptTransport;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vm_memory::{Bytes, GuestAddress};
+
+    /// A guest whose other CPUs still run may go on filling the queue.
+    #[test]
+    fn the_last_of_the_queue_has_an_end() {
+        const SIZE: u16 = 16;
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let rings = Rings::new(GuestAddress(0), &mem, SIZE);
+        for n in 0..SIZE as usize {
+            // (No packet: it is taken all the same.)
+            rings.dtable[n].set(0x8000, 1, 0, 0);
+            rings.avail.ring[n].set(n as u16);
+        }
+        rings.avail.idx.set(SIZE);
+        let (filled, used) = (rings.avail.idx.location, rings.used.idx.location);
+        let mut vsock = Vsock::new(3, None, None, TsiFlags::empty()).unwrap();
+        vsock.queue_tx = Some(Arc::new(Mutex::new(rings.create_queue())));
+        let irq = InterruptTransport::new(DummyIrqChip::new().into(), "vsock".into()).unwrap();
+        vsock.device_state = DeviceState::Activated(mem.clone(), irq);
+
+        let over = Arc::new(AtomicBool::new(false));
+        let (stop, guest) = (over.clone(), mem.clone());
+        let cpu = std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let taken: u16 = guest.read_obj(used).unwrap();
+                guest.write_obj(taken.wrapping_add(SIZE), filled).unwrap();
+            }
+        });
+        let (done, ended) = std::sync::mpsc::channel();
+        let vmm = std::thread::spawn(move || {
+            vsock.process_last_tx();
+            let _ = done.send(());
+        });
+        let ended = ended.recv_timeout(std::time::Duration::from_secs(10));
+        over.store(true, Ordering::SeqCst);
+        cpu.join().unwrap();
+        vmm.join().unwrap();
+        assert!(ended.is_ok());
+        assert_eq!(rings.used.idx.get(), SIZE);
     }
 }
