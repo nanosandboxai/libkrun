@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::proxy::{Checked, Proxy};
 use crate::virtio::InterruptTransport;
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, RecvTimeoutError};
 use utils::epoll::{ControlOperation, Epoll, EpollEvent};
 
 pub type ProxyMap = Arc<RwLock<HashMap<u64, Mutex<Box<dyn Proxy>>>>>;
@@ -25,7 +25,7 @@ pub struct ReaperThread {
     proxy_map: ProxyMap,
     released_map: HashMap<u64, Instant>,
     /// Those to ask, and when next.
-    checks: HashMap<u64, Instant>,
+    pub(super) checks: HashMap<u64, Instant>,
     epoll: Epoll,
     interrupt: InterruptTransport,
 }
@@ -79,15 +79,16 @@ impl ReaperThread {
         timeout
     }
 
-    /// Ask those whose time has come. Returns how long the next one has.
-    fn ask(&mut self) -> Duration {
+    /// Ask those whose time has come, each once however long it was: the VM may have been
+    /// suspended. Returns how long the next one has.
+    pub(super) fn ask(&mut self) -> Duration {
         let now = Instant::now();
         let due = self.checks.iter().filter(|(_, at)| **at <= now);
         for id in due.map(|(id, _)| *id).collect::<Vec<_>>() {
             let proxies = self.proxy_map.read().unwrap();
             let checked = proxies.get(&id).map_or(Checked::Over, |proxy| {
                 let mut proxy = proxy.lock().unwrap();
-                let checked = proxy.check(now);
+                let checked = proxy.check();
                 if matches!(checked, Checked::End(_)) {
                     // (While it is locked, as everywhere.)
                     let (fd, none) = (proxy.as_raw_fd(), EpollEvent::default());
@@ -120,7 +121,9 @@ impl ReaperThread {
                 Ok(Later::Check(id)) => {
                     self.checks.entry(id).or_insert(Instant::now() + CHECK);
                 }
-                Err(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                // Nobody is left to send.
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     }

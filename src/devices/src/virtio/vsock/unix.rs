@@ -47,8 +47,10 @@ struct Pending {
 const MAX_WAITING: usize = 256 * 1024 * 1024;
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 
-/// How long a guest may leave unread what a host that is gone wrote.
-const UNREAD: Duration = Duration::from_secs(5);
+/// How often, once a second, a guest is asked for that sends to a host that is gone and
+/// reads nothing of what that wrote, until it is told by a reset. What the host wrote
+/// goes with it, so one that only reads late, or was suspended, is not told.
+const UNREAD: u32 = 45;
 
 /// A reader that has taken nothing for so long is stuck, not slow.
 const STUCK: Duration = Duration::from_secs(3);
@@ -200,8 +202,10 @@ pub struct UnixProxy {
     /// The host's peer is gone. What it wrote before is still read for the guest, and
     /// what the guest sends goes nowhere until it learns of it.
     host_left: bool,
-    /// When the guest last read something of the host's.
-    read: Instant,
+    /// The guest has sent something since then.
+    sent_in_vain: bool,
+    /// How often it was asked for since the guest read something of the host's.
+    unread: u32,
     /// Bytes of the guest that the host socket took.
     tx_cnt: Wrapping<u32>,
     last_tx_cnt_sent: Wrapping<u32>,
@@ -287,7 +291,8 @@ impl UnixProxy {
             then: Then::GoOn,
             stuck: Instant::now(),
             host_left: false,
-            read: Instant::now(),
+            sent_in_vain: false,
+            unread: 0,
             tx_cnt: Wrapping(0),
             last_tx_cnt_sent: Wrapping(0),
             push_cnt: Wrapping(0),
@@ -325,7 +330,8 @@ impl UnixProxy {
             then: Then::GoOn,
             stuck: Instant::now(),
             host_left: false,
-            read: Instant::now(),
+            sent_in_vain: false,
+            unread: 0,
             tx_cnt: Wrapping(0),
             last_tx_cnt_sent: Wrapping(0),
             peer_buf_alloc: 0,
@@ -369,6 +375,26 @@ impl UnixProxy {
 
     fn poll(&self) -> Option<(u64, RawFd, EventSet)> {
         Some((self.id, self.fd.as_raw_fd(), self.events()))
+    }
+
+    /// The guest's buffer, and what it has read of the host's: in every packet of it.
+    fn credit_told(&mut self, buf_alloc: u32, fwd_cnt: u32) -> ProxyUpdate {
+        self.peer_buf_alloc = buf_alloc;
+        if self.peer_fwd_cnt != Wrapping(fwd_cnt) {
+            self.unread = 0;
+        }
+        self.peer_fwd_cnt = Wrapping(fwd_cnt);
+
+        // It answers a request at once, also when it has read nothing. To ask again then
+        // would go on without pause; it says so by itself once it has read.
+        if self.status != ProxyStatus::WaitingCreditUpdate || self.peer_avail_credit() == 0 {
+            return ProxyUpdate::default();
+        }
+        self.status = ProxyStatus::Connected;
+        ProxyUpdate {
+            polling: self.poll(),
+            ..Default::default()
+        }
     }
 
     /// Count `taken` more bytes that the host socket took, and give the guest their
@@ -428,13 +454,13 @@ impl UnixProxy {
             return self.end(why);
         }
         self.host_left = true;
-        self.read = Instant::now();
+        self.unread = 0;
         self.then = Then::GoOn;
         let dropped = std::mem::take(&mut self.pending).bytes.len();
         let mut update = ProxyUpdate::default();
         self.give_credit(dropped, &mut update);
         update.polling = self.poll();
-        // The guest is told once it has read the rest, or does not read it.
+        // The guest is told once it has read the rest, or sends and does not read it.
         update.check_later = true;
         update
     }
@@ -448,6 +474,7 @@ impl UnixProxy {
         }
 
         if self.host_left {
+            self.sent_in_vain = true;
             self.give_credit(buf.len(), &mut update);
             return (0, update);
         }
@@ -460,6 +487,7 @@ impl UnixProxy {
                 let mut update = self.host_leaves(e);
                 // (This went nowhere, too.)
                 if self.host_left {
+                    self.sent_in_vain = true;
                     self.give_credit(buf.len(), &mut update);
                 }
                 return (0, update);
@@ -825,7 +853,9 @@ impl Proxy for UnixProxy {
         let Some(buf) = pkt.buf() else {
             return ProxyUpdate::default();
         };
+        let credit = self.credit_told(pkt.buf_alloc(), pkt.fwd_cnt());
         let mut update = self.send_on(buf).1;
+        update.polling = update.polling.or(credit.polling);
         update.make_room = too_much_waits();
         update
     }
@@ -854,20 +884,7 @@ impl Proxy for UnixProxy {
             self.rx_cnt,
             pkt.fwd_cnt()
         );
-        self.peer_buf_alloc = pkt.buf_alloc();
-        if self.peer_fwd_cnt != Wrapping(pkt.fwd_cnt()) {
-            self.read = Instant::now();
-        }
-        self.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
-
-        if self.status != ProxyStatus::Closed {
-            self.status = ProxyStatus::Connected;
-        }
-
-        ProxyUpdate {
-            polling: self.poll(),
-            ..Default::default()
-        }
+        self.credit_told(pkt.buf_alloc(), pkt.fwd_cnt())
     }
 
     fn push_op_request(&self) {
@@ -936,12 +953,12 @@ impl Proxy for UnixProxy {
         (holds > 0).then_some((self.stuck, holds))
     }
 
-    fn check(&mut self, now: Instant) -> Checked {
+    fn check(&mut self) -> Checked {
         if !self.host_left || self.status == ProxyStatus::Closed {
             return Checked::Over;
         }
-        // It may send, and would go on without ever knowing.
-        match now.saturating_duration_since(self.read) >= UNREAD {
+        self.unread += u32::from(self.sent_in_vain);
+        match self.unread >= UNREAD {
             true => Checked::End(self.end(Errno::EPIPE)),
             false => Checked::Again,
         }
@@ -979,7 +996,7 @@ impl Proxy for UnixProxy {
                 let (signal_queue, wait_credit) = self.recv_pkt();
                 update.signal_queue |= signal_queue;
                 if signal_queue {
-                    self.read = Instant::now();
+                    self.unread = 0;
                 }
 
                 if wait_credit && self.status != ProxyStatus::WaitingCreditUpdate {
@@ -1211,11 +1228,24 @@ mod tests {
         (proxy, theirs)
     }
 
+    /// (On macOS a read that begins just as the other side is shut down, behind its last
+    /// bytes, is seldom not woken by it. It sees the end when it asks again.)
     fn read_all(mut theirs: UnixStream) -> std::thread::JoinHandle<Vec<u8>> {
+        let limit = Duration::from_millis(200);
+        theirs.set_read_timeout(Some(limit)).unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
         std::thread::spawn(move || {
-            let mut got = Vec::new();
-            theirs.read_to_end(&mut got).unwrap();
-            got
+            let (mut got, mut part) = (Vec::new(), [0; 8192]);
+            loop {
+                match theirs.read(&mut part) {
+                    Ok(0) => return got,
+                    Ok(n) => got.extend(&part[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < until, "no end");
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
         })
     }
 
@@ -1356,9 +1386,7 @@ mod tests {
         let last = (0..20).map(|_| proxy.send_on(&packet).1).last().unwrap();
         assert!(proxy.status == ProxyStatus::Closed && proxy.events().is_empty());
         assert!(matches!(last.remove_proxy, ProxyRemoval::Keep));
-        // (Else it waits for as long as the proxy is there.)
-        let limit = std::time::Duration::from_secs(5);
-        theirs.set_read_timeout(Some(limit)).unwrap();
+        // (Else it would wait for as long as the proxy is there.)
         assert!(read_all(theirs).join().unwrap().len() < MANY);
     }
 
@@ -1458,29 +1486,54 @@ mod tests {
         assert_eq!(most_stuck(&map, goes_on + STUCK), Some(0));
     }
 
-    /// A guest that does not read what a host wrote that is gone is told all the same.
+    /// A guest that sends to a host that is gone, and does not read what that wrote, is
+    /// told all the same. One that only reads late is not: it would lose it.
     #[test]
-    fn a_guest_that_does_not_read_is_told_after_a_while() {
+    fn a_guest_that_sends_in_vain_is_told_after_a_while() {
         let (mut proxy, theirs) = proxy_that_waits_for_nothing();
         proxy.status = ProxyStatus::WaitingCreditUpdate;
         assert_eq!(proxy.events(), EventSet::OUT | EventSet::EDGE_TRIGGERED);
-        assert!(matches!(proxy.check(Instant::now()), Checked::Over));
+        assert!(matches!(proxy.check(), Checked::Over));
         drop(theirs);
         let update = proxy.process_event(EventSet::OUT | EventSet::HANG_UP);
         assert!(update.check_later && proxy.events().is_empty());
         let told = |proxy: &UnixProxy| proxy.rxq.lock().unwrap().len();
-        let (left, before) = (proxy.read, told(&proxy));
-        assert!(matches!(proxy.check(left + UNREAD / 2), Checked::Again));
+        let before = told(&proxy);
+        let again = |proxy: &mut UnixProxy, times: u32| {
+            (0..times).all(|_| matches!(proxy.check(), Checked::Again))
+        };
+        assert!(again(&mut proxy, UNREAD * 10));
+        proxy.send_on(&[1; 10]);
+        assert!(again(&mut proxy, UNREAD - 1));
         // One that reads, however slowly, has more time.
-        proxy.read = left + UNREAD;
-        assert!(matches!(proxy.check(left + UNREAD * 3 / 2), Checked::Again));
+        proxy.rx_cnt = Wrapping(256 * 1024 + 1);
+        proxy.credit_told(256 * 1024, 1);
+        assert!(again(&mut proxy, UNREAD - 1));
         assert_eq!(told(&proxy), before);
-        let Checked::End(update) = proxy.check(left + UNREAD * 2) else {
+        let Checked::End(update) = proxy.check() else {
             panic!("not told");
         };
         assert!(update.signal_queue && proxy.status == ProxyStatus::Closed);
         assert_eq!(told(&proxy), before + 1);
-        assert!(matches!(proxy.check(left + UNREAD * 9), Checked::Over));
+        assert!(matches!(proxy.check(), Checked::Over));
+    }
+
+    /// Without credit the proxy waits: it does not ask again for each answer that there
+    /// is none. Credit that comes with the guest's data counts, too.
+    #[test]
+    fn an_answer_without_credit_changes_nothing() {
+        let (mut proxy, _theirs) = proxy_that_waits_for_nothing();
+        proxy.rx_cnt = Wrapping(256 * 1024);
+        proxy.status = ProxyStatus::WaitingCreditUpdate;
+        assert!(proxy.credit_told(256 * 1024, 0).polling.is_none());
+        assert!(proxy.status == ProxyStatus::WaitingCreditUpdate);
+        let update = proxy.credit_told(256 * 1024, 100);
+        assert!(proxy.status == ProxyStatus::Connected && proxy.peer_avail_credit() == 100);
+        assert_eq!(update.polling.unwrap().2, EventSet::IN);
+        // What was over is.
+        proxy.status = ProxyStatus::Closed;
+        assert!(proxy.credit_told(256 * 1024, 200).polling.is_none());
+        assert!(proxy.status == ProxyStatus::Closed);
     }
 
     /// It is the reaper that asks.
@@ -1493,7 +1546,8 @@ mod tests {
         proxy.status = ProxyStatus::WaitingCreditUpdate;
         drop(theirs);
         proxy.process_event(EventSet::HANG_UP);
-        proxy.read = Instant::now().checked_sub(UNREAD).unwrap();
+        proxy.send_on(&[1; 10]);
+        proxy.unread = UNREAD - 1;
         let map = HashMap::from([(1, Mutex::new(Box::new(proxy) as Box<dyn Proxy>))]);
         let map = Arc::new(std::sync::RwLock::new(map));
         let irq = InterruptTransport::new(DummyIrqChip::new().into(), "vsock".into()).unwrap();
@@ -1510,6 +1564,33 @@ mod tests {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// A pause of the VM is no time in which its guest could have read.
+    #[test]
+    fn a_pause_is_asked_for_once() {
+        use super::super::reaper::ReaperThread;
+        use crate::legacy::DummyIrqChip;
+        use crate::virtio::InterruptTransport;
+        let (mut proxy, theirs) = proxy_that_waits_for_nothing();
+        proxy.status = ProxyStatus::WaitingCreditUpdate;
+        drop(theirs);
+        proxy.process_event(EventSet::HANG_UP);
+        proxy.send_on(&[1; 10]);
+        proxy.unread = UNREAD - 2;
+        let map = HashMap::from([(1, Mutex::new(Box::new(proxy) as Box<dyn Proxy>))]);
+        let map = Arc::new(std::sync::RwLock::new(map));
+        let irq = InterruptTransport::new(DummyIrqChip::new().into(), "vsock".into()).unwrap();
+        let (_sender, receiver) = crossbeam_channel::unbounded();
+        let epoll = utils::epoll::Epoll::new().unwrap();
+        let mut reaper = ReaperThread::new(receiver, map.clone(), epoll, irq);
+        // It was due an hour ago.
+        let ago = Instant::now().checked_sub(Duration::from_secs(3600));
+        reaper.checks.insert(1, ago.unwrap());
+        for _ in 0..3 {
+            reaper.ask();
+        }
+        assert!(map.read().unwrap()[&1].lock().unwrap().status() != ProxyStatus::Closed);
     }
 
     /// Nothing is polled any more, or its end would be reported without pause.
@@ -1692,15 +1773,8 @@ mod end_tests {
                 reset |= matches!(rx, super::super::muxer::MuxerRx::Reset { .. });
             }
             // The guest has read all of it, and says so when it is asked.
-            proxy.peer_fwd_cnt = proxy.rx_cnt;
-            if proxy.status == ProxyStatus::WaitingCreditUpdate {
-                proxy.status = ProxyStatus::Connected;
-                let update = ProxyUpdate {
-                    polling: Some((1, proxy.fd.as_raw_fd(), events_of(&proxy))),
-                    ..Default::default()
-                };
-                poll(&epoll, &update);
-            }
+            let read = proxy.rx_cnt.0;
+            poll(&epoll, &proxy.credit_told(64 * 1024, read));
         }
         if let Some(writer) = writer {
             // (It would wait for ever for a proxy that takes no more.)
@@ -1771,6 +1845,48 @@ mod end_tests {
         proxy.process_event(events[0].event_set());
         assert!(proxy.status == ProxyStatus::Closed);
         assert_eq!(proxy.rxq.lock().unwrap().len(), 1);
+    }
+
+    /// The rest of what a host wrote that is gone is there for a guest that reads it much
+    /// later, also after a pause of the VM: then the reaper asks once, not once for each
+    /// second of it.
+    #[test]
+    fn a_guest_that_reads_late_gets_it_all() {
+        use super::super::proxy::Checked;
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
+        let rings = Rings::new(GuestAddress(0), &mem, BUFFERS);
+        let at = |n: usize| 0x10000 + (n * BUFFER) as u64;
+        for n in 0..BUFFERS as usize {
+            rings.dtable[n].set(at(n), BUFFER as u32, 2, 0);
+            rings.avail.ring[n].set(n as u16);
+        }
+        rings.avail.idx.set(BUFFERS);
+        let queue = Arc::new(Mutex::new(rings.create_queue()));
+        let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
+        let mut proxy = UnixProxy::new_reverse(1, 3, 5000, 1024, ours.into(), mem, queue, rxq);
+        // It has room for a part of it.
+        proxy.peer_buf_alloc = 1000;
+        proxy.switch_to_connected();
+        theirs.write_all(&[7; 5000]).unwrap();
+        drop(theirs);
+        proxy.process_event(EventSet::IN | EventSet::HANG_UP);
+        assert!(proxy.status == ProxyStatus::WaitingCreditUpdate && proxy.rx_cnt.0 == 1000);
+        if !proxy.host_left {
+            proxy.process_event(EventSet::OUT | EventSet::HANG_UP);
+        }
+        proxy.send_on(&[1; 10]);
+        for _ in 0..10 {
+            assert!(matches!(proxy.check(), Checked::Again));
+        }
+        let mut update = ProxyUpdate::default();
+        while proxy.status != ProxyStatus::Closed {
+            assert!(proxy.rx_cnt.0 <= 5000);
+            proxy.credit_told(1000, proxy.rx_cnt.0);
+            update = proxy.process_event(EventSet::IN);
+        }
+        assert_eq!(proxy.rx_cnt.0, 5000);
+        assert!(matches!(update.remove_proxy, ProxyRemoval::Deferred));
     }
 
     fn events_of(proxy: &UnixProxy) -> EventSet {

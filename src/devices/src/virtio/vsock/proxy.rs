@@ -115,7 +115,7 @@ pub trait Proxy: Send + AsRawFd {
         None
     }
     /// Asked every second from `check_later` on, until it is `Over`.
-    fn check(&mut self, _now: Instant) -> Checked {
+    fn check(&mut self) -> Checked {
         Checked::Over
     }
     /// End the connection, whatever waits.
