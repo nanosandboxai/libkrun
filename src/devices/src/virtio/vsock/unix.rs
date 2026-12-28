@@ -202,7 +202,7 @@ pub struct UnixProxy {
     /// The host's peer is gone. What it wrote before is still read for the guest, and
     /// what the guest sends goes nowhere until it learns of it.
     host_left: bool,
-    /// The guest has sent something since then.
+    /// The guest has sent something since then, and since it was last asked for.
     sent_in_vain: bool,
     /// How often it was asked for since the guest read something of the host's.
     unread: u32,
@@ -380,10 +380,12 @@ impl UnixProxy {
     /// The guest's buffer, and what it has read of the host's: in every packet of it.
     fn credit_told(&mut self, buf_alloc: u32, fwd_cnt: u32) -> ProxyUpdate {
         self.peer_buf_alloc = buf_alloc;
-        if self.peer_fwd_cnt != Wrapping(fwd_cnt) {
+        // Only forwards: an older packet may be looked at later.
+        let read = Wrapping(fwd_cnt) - self.peer_fwd_cnt;
+        if read.0 != 0 && read.0 <= u32::MAX / 2 {
+            self.peer_fwd_cnt = Wrapping(fwd_cnt);
             self.unread = 0;
         }
-        self.peer_fwd_cnt = Wrapping(fwd_cnt);
 
         // It answers a request at once, also when it has read nothing. To ask again then
         // would go on without pause; it says so by itself once it has read.
@@ -584,7 +586,9 @@ impl UnixProxy {
     }
 
     fn peer_avail_credit(&self) -> usize {
-        (Wrapping(self.peer_buf_alloc) - (self.rx_cnt - self.peer_fwd_cnt)).0 as usize
+        // (There may be more on its way than the guest's buffer holds by now.)
+        let on_its_way = (self.rx_cnt - self.peer_fwd_cnt).0;
+        self.peer_buf_alloc.saturating_sub(on_its_way) as usize
     }
 
     fn recv_to_pkt(&self, pkt: &mut VsockPacket) -> RecvPkt {
@@ -957,7 +961,8 @@ impl Proxy for UnixProxy {
         if !self.host_left || self.status == ProxyStatus::Closed {
             return Checked::Over;
         }
-        self.unread += u32::from(self.sent_in_vain);
+        // (Only one that goes on sending counts.)
+        self.unread += u32::from(std::mem::take(&mut self.sent_in_vain));
         match self.unread >= UNREAD {
             true => Checked::End(self.end(Errno::EPIPE)),
             false => Checked::Again,
@@ -1503,13 +1508,23 @@ mod tests {
             (0..times).all(|_| matches!(proxy.check(), Checked::Again))
         };
         assert!(again(&mut proxy, UNREAD * 10));
+        // One that sent something once does not go on in vain.
         proxy.send_on(&[1; 10]);
+        assert!(again(&mut proxy, UNREAD * 10));
+        let again = |proxy: &mut UnixProxy, times: u32| {
+            (0..times).all(|_| {
+                proxy.send_on(&[1; 10]);
+                matches!(proxy.check(), Checked::Again)
+            })
+        };
+        proxy.unread = 0;
         assert!(again(&mut proxy, UNREAD - 1));
         // One that reads, however slowly, has more time.
         proxy.rx_cnt = Wrapping(256 * 1024 + 1);
         proxy.credit_told(256 * 1024, 1);
         assert!(again(&mut proxy, UNREAD - 1));
         assert_eq!(told(&proxy), before);
+        proxy.send_on(&[1; 10]);
         let Checked::End(update) = proxy.check() else {
             panic!("not told");
         };
@@ -1530,6 +1545,17 @@ mod tests {
         let update = proxy.credit_told(256 * 1024, 100);
         assert!(proxy.status == ProxyStatus::Connected && proxy.peer_avail_credit() == 100);
         assert_eq!(update.polling.unwrap().2, EventSet::IN);
+        // An older counter, or a smaller buffer than what is on its way, is no credit.
+        proxy.status = ProxyStatus::WaitingCreditUpdate;
+        proxy.rx_cnt += 100;
+        for (buf_alloc, fwd_cnt) in [(256 * 1024, 0), (256 * 1024, 100), (1000, 100), (0, 0)] {
+            assert!(proxy.credit_told(buf_alloc, fwd_cnt).polling.is_none());
+            assert_eq!((proxy.peer_avail_credit(), proxy.peer_fwd_cnt.0), (0, 100));
+        }
+        // The counter goes round.
+        (proxy.peer_fwd_cnt, proxy.rx_cnt) = (Wrapping(u32::MAX - 9), Wrapping(90));
+        assert!(proxy.credit_told(100, 40).polling.is_some());
+        assert_eq!(proxy.peer_avail_credit(), 50);
         // What was over is.
         proxy.status = ProxyStatus::Closed;
         assert!(proxy.credit_told(256 * 1024, 200).polling.is_none());
