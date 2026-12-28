@@ -469,7 +469,9 @@ impl Proxy for TsiDgramProxy {
                     peer_port: self.peer_port,
                     fwd_cnt: self.tx_cnt.0,
                 };
-                update.push_credit_req = Some(rx);
+                // Now, while the proxy is locked: a credit update of the device's
+                // thread could overtake it, and the guest believes the last counter.
+                push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
             }
 
             if self.status == ProxyStatus::WaitingCreditUpdate {

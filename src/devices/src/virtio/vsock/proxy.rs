@@ -4,7 +4,6 @@ use std::os::fd::OwnedFd;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::time::Instant;
 
-use super::muxer::MuxerRx;
 use super::packet::{TsiAcceptReq, TsiConnectReq, TsiListenReq, TsiSendtoAddr, VsockPacket};
 use nix::sys::socket::AddressFamily;
 use utils::epoll::EventSet;
@@ -68,7 +67,6 @@ pub struct ProxyUpdate {
     pub polling: Option<(u64, RawFd, EventSet)>,
     pub new_proxy: Option<(u32, OwnedFd, AddressFamily, NewProxyType)>,
     pub push_accept: Option<(u64, u64)>,
-    pub push_credit_req: Option<MuxerRx>,
     /// More waits for readers of the host than may.
     pub make_room: bool,
     /// The proxy is to be asked later ([`Proxy::check`]).

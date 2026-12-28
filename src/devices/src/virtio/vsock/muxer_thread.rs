@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::super::Queue as VirtQueue;
-use super::muxer::{push_packet, MuxerRx, ProxyMap};
+use super::muxer::ProxyMap;
 use super::muxer_rxq::{rx_to_pkt, MuxerRxQ};
 use super::packet::VsockPacket;
 use super::proxy::{NewProxyType, Proxy, ProxyRemoval, ProxyUpdate};
@@ -99,11 +99,6 @@ impl MuxerThread {
             .unwrap();
     }
 
-    fn send_credit_request(&self, credit_rx: MuxerRx) {
-        debug!("send_credit_request");
-        push_packet(self.cid, credit_rx, &self.rxq, &self.queue, &self.mem);
-    }
-
     pub fn update_polling(&self, id: u64, fd: RawFd, evset: EventSet) {
         debug!("update_polling id={id} fd={fd:?} evset={evset:?}");
         let _ = self
@@ -119,11 +114,6 @@ impl MuxerThread {
     fn process_proxy_update(&self, id: u64, update: ProxyUpdate, thread_rng: &mut ThreadRng) {
         if let Some(polling) = update.polling {
             self.update_polling(polling.0, polling.1, polling.2);
-        }
-
-        if let Some(credit_rx) = update.push_credit_req {
-            debug!("send_credit_request");
-            self.send_credit_request(credit_rx);
         }
 
         if update.check_later {
@@ -258,6 +248,7 @@ impl MuxerThread {
 #[cfg(test)]
 mod tests {
     use super::super::super::queue::tests::VirtQueue as Rings;
+    use super::super::muxer::MuxerRx;
     use super::*;
     use vm_memory::{Bytes, GuestAddress};
 

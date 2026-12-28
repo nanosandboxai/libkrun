@@ -1011,7 +1011,10 @@ impl Proxy for UnixProxy {
                         peer_port: self.peer_port,
                         fwd_cnt: self.tx_cnt.0,
                     };
-                    update.push_credit_req = Some(rx);
+                    // Now, while the proxy is locked: a credit update of the device's
+                    // thread could overtake it, and the guest believes the last counter.
+                    push_packet(self.cid, rx, &self.rxq, &self.queue, &self.mem);
+                    update.signal_queue = true;
                 }
 
                 if self.status == ProxyStatus::Closed && self.host_left {
@@ -1709,6 +1712,36 @@ mod end_tests {
                 let _ = epoll.ctl(ControlOperation::Add, fd, &event);
             }
         }
+    }
+
+    /// The guest believes the last counter it gets. So a request for credit is in its
+    /// queue before anyone else gets at the proxy, who could tell it a newer one.
+    #[test]
+    fn a_request_for_credit_keeps_its_place() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
+        let rings = Rings::new(GuestAddress(0), &mem, BUFFERS);
+        rings.dtable[0].set(0x10000, BUFFER as u32, 2, 0);
+        rings.avail.ring[0].set(0);
+        rings.avail.idx.set(1);
+        let queue = Arc::new(Mutex::new(rings.create_queue()));
+        let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut proxy =
+            UnixProxy::new_reverse(1, 3, 5000, 1024, ours.into(), mem.clone(), queue, rxq);
+        proxy.switch_to_connected();
+        proxy.peer_buf_alloc = 1000;
+        proxy.rx_cnt = Wrapping(1000);
+        proxy.tx_cnt = Wrapping(77);
+        theirs.write_all(&[1; 10]).unwrap();
+
+        let update = proxy.process_event(EventSet::IN);
+        assert!(proxy.status == ProxyStatus::WaitingCreditUpdate);
+        assert_eq!(rings.used.idx.get(), 1);
+        let word = |o: u64| mem.read_obj::<u32>(GuestAddress(0x10000 + o)).unwrap();
+        let op = (word(28) >> 16) as u16;
+        assert_eq!((op, word(40)), (uapi::VSOCK_OP_CREDIT_REQUEST, 77));
+        // (Nothing else may come that tells the guest of it.)
+        assert!(update.signal_queue);
     }
 
     /// Returns what the guest got before the reset, and whether there was one.
