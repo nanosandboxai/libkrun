@@ -537,19 +537,6 @@ fn full_path(dev: i32, ino: u64) -> Option<Vec<u8>> {
     Some(CStr::from_bytes_until_nul(path).ok()?.to_bytes().to_vec())
 }
 
-/// For a name in a listing of which nothing more is said.
-fn no_entry() -> Entry {
-    Entry {
-        inode: 0,
-        generation: 0,
-        // Safe because zeroed is a value of it, and the guest ignores it.
-        attr: unsafe { std::mem::zeroed() },
-        attr_flags: 0,
-        attr_timeout: Duration::ZERO,
-        entry_timeout: Duration::ZERO,
-    }
-}
-
 fn version(st: &bindings::stat64) -> Version {
     Version {
         size: st.st_size,
@@ -2027,6 +2014,14 @@ impl FileSystem for PassthroughFs {
             self.announce_submounts.store(true, Ordering::Relaxed);
         }
 
+        // Every lookup costs a round trip through the VMM, so let the kernel fetch a directory's
+        // attributes along with its entries, and look up names in one directory concurrently.
+        // Neither `readdirplus` nor `lookup` takes a lock on the directory.
+        opts |= capable
+            & (FsOptions::DO_READDIRPLUS
+                | FsOptions::READDIRPLUS_AUTO
+                | FsOptions::PARALLEL_DIROPS);
+
         Ok(opts)
     }
 
@@ -2189,7 +2184,9 @@ impl FileSystem for PassthroughFs {
             let name = CString::new(dir_entry.name).map_err(|_| einval())?;
             // Without room for it, or if it has just gone, the name alone: the guest looks
             // it up if it needs it.
-            let entry = self.entry(ctx, inode, &name).unwrap_or_else(|_| no_entry());
+            let entry = self
+                .entry(ctx, inode, &name)
+                .unwrap_or_else(|_| Entry::without_attributes());
 
             let inode = entry.inode;
             let added = add_entry(dir_entry, entry);

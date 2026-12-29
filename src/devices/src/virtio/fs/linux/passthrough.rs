@@ -183,19 +183,6 @@ fn einval() -> io::Error {
     io::Error::from_raw_os_error(libc::EINVAL)
 }
 
-/// For a name in a listing of which nothing more is said.
-fn no_entry() -> Entry {
-    Entry {
-        inode: 0,
-        generation: 0,
-        // Safe because zeroed is a value of it, and the guest ignores it.
-        attr: unsafe { std::mem::zeroed() },
-        attr_flags: 0,
-        attr_timeout: Duration::ZERO,
-        entry_timeout: Duration::ZERO,
-    }
-}
-
 fn version(st: &libc::stat64) -> Version {
     Version {
         size: st.st_size,
@@ -2374,10 +2361,12 @@ impl FileSystem for PassthroughFs {
             let name = CString::new(dir_entry.name).map_err(|_| einval())?;
             // The guest's kernel knows these, and does not take them in.
             let entry = match dir_entry.name {
-                b"." | b".." => no_entry(),
+                b"." | b".." => Entry::without_attributes(),
                 // Without room for it, or if it has just gone, the name alone: the guest
                 // looks it up if it needs it.
-                _ => self.entry(ctx, inode, &name).unwrap_or_else(|_| no_entry()),
+                _ => self
+                    .entry(ctx, inode, &name)
+                    .unwrap_or_else(|_| Entry::without_attributes()),
             };
 
             let inode = entry.inode;
