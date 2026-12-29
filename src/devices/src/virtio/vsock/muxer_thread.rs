@@ -5,9 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::super::Queue as VirtQueue;
-use super::muxer::ProxyMap;
-use super::muxer_rxq::{rx_to_pkt, MuxerRxQ};
-use super::packet::VsockPacket;
+use super::muxer::{drain_rxq, ProxyMap};
+use super::muxer_rxq::MuxerRxQ;
 use super::proxy::{NewProxyType, Proxy, ProxyRemoval, ProxyUpdate};
 use super::tsi_stream::TsiStreamProxy;
 
@@ -30,40 +29,6 @@ pub struct MuxerThread {
     interrupt: InterruptTransport,
     reaper_sender: Sender<Later>,
     unix_ipc_port_map: HashMap<u32, (PathBuf, bool)>,
-}
-
-/// Send the packets that waited for a buffer of the guest, in their order.
-fn drain_rxq(
-    cid: u64,
-    rxq: &Mutex<MuxerRxQ>,
-    queue: &Mutex<VirtQueue>,
-    mem: &GuestMemoryMmap,
-) -> bool {
-    let mut queue = queue.lock().unwrap();
-    let mut rxq = rxq.lock().unwrap();
-    let mut drained = false;
-
-    // The buffer first: a packet taken out of `rxq` could only go back to its end.
-    while !rxq.is_empty() {
-        let Some(head) = queue.pop(mem) else { break };
-        let used = match VsockPacket::from_rx_virtq_head(&head) {
-            Ok(mut pkt) => {
-                let Some(rx) = rxq.pop() else { break };
-                rx_to_pkt(cid, rx, &mut pkt);
-                pkt.hdr().len() as u32 + pkt.len()
-            }
-            Err(e) => {
-                warn!("RX queue error: {e:?}");
-                0
-            }
-        };
-        if let Err(e) = queue.add_used(mem, head.index, used) {
-            error!("failed to add used elements to the queue: {e:?}");
-        }
-        drained = true;
-    }
-
-    drained
 }
 
 impl MuxerThread {
@@ -248,7 +213,7 @@ impl MuxerThread {
 #[cfg(test)]
 mod tests {
     use super::super::super::queue::tests::VirtQueue as Rings;
-    use super::super::muxer::MuxerRx;
+    use super::super::muxer::{push_packet, MuxerRx};
     use super::*;
     use vm_memory::{Bytes, GuestAddress};
 
@@ -289,5 +254,41 @@ mod tests {
         assert_eq!([0, 1, 2, 3].map(|n| port_in(&mem, n)), [1, 2, 3, 4]);
         assert!(rxq.lock().unwrap().is_empty());
         assert!(!drain_rxq(3, &rxq, &queue, &mem));
+    }
+
+    /// A packet that waits for a buffer is not overtaken by one that comes when there is
+    /// one: the guest believes the last counter it gets, and with an older one it may
+    /// have no room to send, for good.
+    #[test]
+    fn what_waits_is_not_overtaken() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let rings = Rings::new(GuestAddress(0), &mem, 16);
+        for n in 0..3 {
+            rings.dtable[n].set(0x10000 + n as u64 * BUFFER as u64, BUFFER, 2, 0);
+            rings.avail.ring[n].set(n as u16);
+        }
+        let queue = Arc::new(Mutex::new(rings.create_queue()));
+        let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
+        let (local_port, peer_port) = (5000, 1024);
+        let request = MuxerRx::CreditRequest {
+            local_port,
+            peer_port,
+            fwd_cnt: 100,
+        };
+        let update = |fwd_cnt| MuxerRx::CreditUpdate {
+            local_port,
+            peer_port,
+            fwd_cnt,
+        };
+        push_packet(3, request, &rxq, &queue, &mem);
+        rings.avail.idx.set(3);
+        push_packet(3, update(200), &rxq, &queue, &mem);
+        push_packet(3, update(300), &rxq, &queue, &mem);
+        let told = |n: u64| -> u32 {
+            mem.read_obj(GuestAddress(0x10000 + n * BUFFER as u64 + 40))
+                .unwrap()
+        };
+        assert_eq!([0, 1, 2].map(told), [100, 200, 300]);
+        assert!(rxq.lock().unwrap().is_empty());
     }
 }

@@ -75,26 +75,66 @@ pub enum MuxerRx {
     },
 }
 
+/// Send `rx` behind what waits already. (It is lost if too much waits.)
 pub fn push_packet(
     cid: u64,
     rx: MuxerRx,
-    rxq_mutex: &Arc<Mutex<MuxerRxQ>>,
-    queue_mutex: &Arc<Mutex<VirtQueue>>,
+    rxq_mutex: &Mutex<MuxerRxQ>,
+    queue_mutex: &Mutex<VirtQueue>,
     mem: &GuestMemoryMmap,
 ) {
+    // The queue stays locked, as whoever sends what waits has it first.
     let mut queue = queue_mutex.lock().unwrap();
-    if let Some(head) = queue.pop(mem) {
-        if let Ok(mut pkt) = VsockPacket::from_rx_virtq_head(&head) {
-            rx_to_pkt(cid, rx, &mut pkt);
-            if let Err(e) = queue.add_used(mem, head.index, pkt.hdr().len() as u32 + pkt.len()) {
-                error!("failed to add used elements to the queue: {e:?}");
-            }
-        }
-    } else {
-        error!("couldn't push pkt to queue, adding it to rxq");
-        drop(queue);
-        rxq_mutex.lock().unwrap().push(rx);
+    let mut rxq = rxq_mutex.lock().unwrap();
+    // Room for `rx`, if the guest has buffers by now.
+    send_waiting(cid, &mut rxq, &mut queue, mem);
+    if !rxq.push(rx) {
+        error!("too many packets wait for a buffer of the guest");
     }
+    send_waiting(cid, &mut rxq, &mut queue, mem);
+}
+
+/// Send the packets that waited for a buffer of the guest, in their order.
+pub(super) fn drain_rxq(
+    cid: u64,
+    rxq: &Mutex<MuxerRxQ>,
+    queue: &Mutex<VirtQueue>,
+    mem: &GuestMemoryMmap,
+) -> bool {
+    let mut queue = queue.lock().unwrap();
+    let mut rxq = rxq.lock().unwrap();
+    send_waiting(cid, &mut rxq, &mut queue, mem)
+}
+
+fn send_waiting(
+    cid: u64,
+    rxq: &mut MuxerRxQ,
+    queue: &mut VirtQueue,
+    mem: &GuestMemoryMmap,
+) -> bool {
+    let mut drained = false;
+
+    // The buffer first: a packet taken out of `rxq` could only go back to its end.
+    while !rxq.is_empty() {
+        let Some(head) = queue.pop(mem) else { break };
+        let used = match VsockPacket::from_rx_virtq_head(&head) {
+            Ok(mut pkt) => {
+                let Some(rx) = rxq.pop() else { break };
+                rx_to_pkt(cid, rx, &mut pkt);
+                pkt.hdr().len() as u32 + pkt.len()
+            }
+            Err(e) => {
+                warn!("RX queue error: {e:?}");
+                0
+            }
+        };
+        if let Err(e) = queue.add_used(mem, head.index, used) {
+            error!("failed to add used elements to the queue: {e:?}");
+        }
+        drained = true;
+    }
+
+    drained
 }
 
 pub struct VsockMuxer {
@@ -204,20 +244,7 @@ impl VsockMuxer {
             }
         };
 
-        let mut queue = queue_mutex.lock().unwrap();
-        if let Some(head) = queue.pop(mem) {
-            if let Ok(mut pkt) = VsockPacket::from_rx_virtq_head(&head) {
-                rx_to_pkt(self.cid, rx, &mut pkt);
-                if let Err(e) = queue.add_used(mem, head.index, pkt.hdr().len() as u32 + pkt.len())
-                {
-                    error!("failed to add used elements to the queue: {e:?}");
-                }
-            }
-        } else {
-            error!("couldn't push pkt to queue, adding it to rxq");
-            drop(queue);
-            self.rxq.lock().unwrap().push(rx);
-        }
+        push_packet(self.cid, rx, &self.rxq, queue_mutex, mem);
     }
 
     pub fn update_polling(&self, id: u64, fd: RawFd, evset: EventSet) {
